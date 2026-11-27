@@ -6,6 +6,7 @@
 #include "gfx/clear.hpp"
 #include "gfx/depth_peek.hpp"
 #include "gfx/frame_packet.hpp"
+#include "gfx/presentation.hpp"
 #include "gfx/resources.hpp"
 #include "gfx/readback/gpu.hpp"
 #include "gfx/recording.hpp"
@@ -14,13 +15,19 @@
 #include "gfx/texture.hpp"
 #include "gfx/texture_replacement.hpp"
 #include "gx/pipeline.hpp"
+#include "gx/frame_interpolation.hpp"
 #include "gx/shader_info.hpp"
+#include "gx/texture.hpp"
 #include "internal.hpp"
 #include "webgpu/gpu.hpp"
 
+#include <absl/container/flat_hash_map.h>
 #include <atomic>
 #include <cstdio>
 #include <fmt/format.h>
+#if defined(MKW_GX_COPY_TESTING)
+#include "gx_sync_support/copy_observation.h"
+#endif
 
 // --- aurora::g_config ---
 namespace aurora {
@@ -70,18 +77,37 @@ void configure(const GXRenderModeObj*) noexcept {}
 namespace aurora::gx {
 const gfx::TextureBind& get_texture(GXTexMapID id) noexcept { return g_gxState.textures[id]; }
 namespace texture {
+namespace {
+absl::flat_hash_map<GXState::CopyTextureKey, GXState::CopyTextureRef> s_copyTextures;
+uint64_t s_copyFrame = 0;
+} // namespace
+
 void invalidate_bindings() noexcept {}
+void invalidate_sources() noexcept {}
 uint64_t current_bind_generation() noexcept { return 1; }
 GXState::CopyTextureRef resolve_copy_texture(const GXState::CopyTextureKey& key) noexcept {
-  auto& ref = g_gxState.copyTextures[key.dest];
-  if (!ref.handle || ref.key != key) {
+  auto& ref = s_copyTextures[key];
+  if (!ref.handle) {
     ref.handle = std::make_shared<gfx::TextureRef>(wgpu::Texture{}, wgpu::TextureView{}, wgpu::TextureView{},
                                                    wgpu::Extent3D{key.width, key.height, 1},
                                                    wgpu::TextureFormat::RGBA8Unorm, 1, key.format);
+    ref.key = key;
   }
-  ref.key = key;
+  if (ref.revision == 0 || s_copyFrame - ref.producedFrame > 1) {
+    ref.consecutiveFrames = 0;
+  } else if (s_copyFrame != ref.producedFrame) {
+    ++ref.consecutiveFrames;
+  }
+  ref.producedFrame = s_copyFrame;
   ++ref.revision;
+  g_gxState.copyTextures[key.dest] = ref;
   return ref;
+}
+void end_frame() noexcept { ++s_copyFrame; }
+void shutdown() noexcept {
+  s_copyTextures.clear();
+  g_gxState.copyTextures.clear();
+  s_copyFrame = 0;
 }
 } // namespace texture
 void evict_texture_object(u32 texObjId) noexcept {
@@ -100,10 +126,12 @@ void evict_tlut_object(u32 tlutObjId) noexcept {
 }
 void evict_copy_texture(const void* dest) noexcept {
   g_gxState.copyTextures.erase(dest);
+  absl::erase_if(texture::s_copyTextures, [dest](const auto& entry) { return entry.first.dest == dest; });
 }
 void shutdown() noexcept {}
 Vec2<uint32_t> logical_fb_size() noexcept { return {640, 480}; }
 gfx::Viewport map_logical_viewport(const gfx::Viewport& logicalViewport) noexcept { return logicalViewport; }
+gfx::Viewport mapped_render_viewport() noexcept { return map_logical_viewport(g_gxState.logicalViewport); }
 gfx::ClipRect map_logical_scissor(const gfx::ClipRect& logicalScissor) noexcept { return logicalScissor; }
 void set_logical_viewport(const gfx::Viewport& viewport) noexcept {
   g_gxState.logicalViewport = viewport;
@@ -115,6 +143,13 @@ void set_logical_scissor(const gfx::ClipRect& scissor) noexcept {
   set_render_scissor(map_logical_scissor(scissor));
 }
 void set_render_scissor(const gfx::ClipRect& scissor) noexcept { g_gxState.renderScissor = scissor; }
+namespace detail {
+std::atomic_uint32_t g_frameInterpolationFps{0};
+}
+std::array<gfx::Range, MaxInterpolatedFrames> record_interpolation_draw(
+    const FrameInterpolationDrawIdentity&, const Mat4x4<float>&, uint16_t,
+    const InterpolatedUniformLayout&) noexcept { return {}; }
+void extend_interpolation_draw(uint16_t) noexcept {}
 } // namespace aurora::gx
 
 // --- Shader/pipeline stubs ---
@@ -146,6 +181,13 @@ static Range push_test_data(std::vector<uint8_t>& target, const uint8_t* data, s
 }
 Range push_uniform(const uint8_t* data, size_t length) { return push_test_data(testing::uniformData, data, length); }
 Range push_storage(const uint8_t* data, size_t length) { return push_test_data(testing::storageData, data, length); }
+const uint8_t* uniform_data(const Range& range) noexcept {
+  if (range.offset > testing::uniformData.size() || range.size > testing::uniformData.size() - range.offset) {
+    return nullptr;
+  }
+  return testing::uniformData.data() + range.offset;
+}
+const uint8_t* vertex_data(const Range&) noexcept { return nullptr; }
 
 Vec2<uint32_t> get_render_target_size() noexcept { return {640, 480}; }
 void set_viewport(const Viewport& viewport) noexcept {}
@@ -232,7 +274,10 @@ std::atomic<uint32_t> offscreenHeight{0};
 
 void resolve_pass_into(TextureHandle texture, ClipRect rect, bool clearColor, bool clearAlpha, bool clearDepth,
                        Vec4<float> clearColorValue, float clearDepthValue, GXTexFmt resolveFormat,
-                       GXPixelFmt sourceFormat) {
+                       GXPixelFmt sourceFormat, const ResolveOptions& options) {
+#if defined(MKW_GX_COPY_TESTING)
+  testing::observe_copy(texture, rect, clearColor, clearAlpha, clearDepth, resolveFormat, options);
+#endif
   testing::resolvePassCount.fetch_add(1, std::memory_order_release);
 }
 void begin_offscreen(uint32_t width, uint32_t height) {
@@ -243,6 +288,10 @@ void begin_offscreen(uint32_t width, uint32_t height) {
 void end_offscreen() { testing::endOffscreenCount.fetch_add(1, std::memory_order_release); }
 bool is_offscreen() noexcept { return false; }
 } // namespace aurora::gfx
+
+namespace aurora::gfx::presentation {
+void notify_guest_write(const void*, size_t) noexcept {}
+}
 
 // --- Readback recording hooks ---
 namespace aurora::gfx {
