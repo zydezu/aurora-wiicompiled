@@ -7,8 +7,13 @@
 
 namespace aurora::gfx::presentation {
 // Records a successful surface present. `duplicated` marks a present that repeated the previous
-// image instead of showing new motion.
-void record_present(bool duplicated) noexcept;
+// image instead of showing new motion, `interpolated` one that showed an interpolated slot rather
+// than the native frame, and `waitNanos` how long acquiring and presenting the surface blocked.
+void record_present(bool duplicated, bool interpolated = false, uint64_t waitNanos = 0, uint64_t deadlineNanos = 0,
+                    uint64_t readyNanos = 0, uint64_t wakeNanos = 0, uint64_t presentCallNanos = 0) noexcept;
+// Counts an interpolated slot that was dropped instead of presented.
+void record_skipped_slot() noexcept;
+uint32_t copy_present_history(AuroraPresentSample* samples, uint32_t capacity) noexcept;
 AuroraPresentTiming snapshot_timing() noexcept;
 
 struct Schedule {
@@ -17,6 +22,14 @@ struct Schedule {
 };
 // Schedule set by the producer for the frame currently being ended.
 Schedule present_schedule() noexcept;
+
+// A frame presented without interpolated slots goes out at a steady offset after the retrace that
+// started it instead of the moment it is ready, so production-time variance does not become present
+// jitter. The offset follows the slowest recent ready time. Render worker only; 0 means present
+// immediately.
+uint64_t native_present_deadline(const Schedule& schedule) noexcept;
+// Reports when a slotless native frame was ready to present (all GPU work submitted).
+void report_native_ready(const Schedule& schedule, uint64_t readyNanos) noexcept;
 bool producer_paced() noexcept;
 
 // Paces presents in blocking present modes to the display refresh so surplus frames are dropped

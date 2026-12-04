@@ -151,6 +151,8 @@ struct DrawCache {
   bool interpRecorded = false;
 };
 DrawCache sDrawCache;
+// Uniform block of the draw being recorded for interpolation, in memory it can read back.
+ByteBuffer sInterpolationUniform;
 
 struct PnMtxUsage {
   uint16_t mask = 0;
@@ -483,8 +485,10 @@ static u32 calc_vtx_size(GXVtxFmt fmt) noexcept {
   return vtxSize;
 }
 
-static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Range vertRange, gfx::Range idxRange,
-                         u32 numIndices) noexcept {
+// `vertexData` is the command-stream copy of the vertices staged at `vertRange`; interpolation reads
+// it instead of the write-combined staging.
+static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8* vertexData, gfx::Range vertRange,
+                         gfx::Range idxRange, u32 numIndices) noexcept {
   auto& state = g_gxState;
   auto& cache = sDrawCache;
 
@@ -548,20 +552,22 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Rang
   const uint8_t* vertices = nullptr;
   uint32_t vtxStride = 0;
   if (interpolate && vtxCount != 0) {
-    vertices = gfx::vertex_data(vertRange);
+    vertices = vertexData;
     vtxStride = vertRange.size / vtxCount;
     usage = pn_mtx_usage(vertices, vtxCount, vtxStride);
   }
   if (!uniformValid) {
-    cache.uniformRange = build_uniform(cache.shaderInfo);
+    const bool recordInterpolation = interpolate && vertices != nullptr;
+    cache.uniformRange = recordInterpolation ? build_uniform(cache.shaderInfo, sInterpolationUniform)
+                                             : build_uniform(cache.shaderInfo);
     state.dirty &= ~DirtyUniform;
     cache.interpUniformBase = UINT32_MAX;
     cache.interpRecorded = false;
-    if (interpolate && vertices != nullptr) {
+    if (recordInterpolation) {
       const size_t projectionOffset = 16 + (cache.shaderInfo.lineMode != 0 ? 16 : 0);
       const size_t positionOffset = projectionOffset + sizeof(Mat4x4<float>);
       const size_t normalOffset = positionOffset + sizeof(Mat3x4<float>) * (MaxPnMtx + MaxTexMtx);
-      const uint8_t* uniformData = gfx::uniform_data(cache.uniformRange);
+      const uint8_t* uniformData = sInterpolationUniform.data();
       Mat4x4<float> projection;
       std::memcpy(&projection, uniformData + projectionOffset, sizeof(projection));
 
@@ -620,7 +626,7 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Rang
   cache.lastDrawFmt = fmt;
   gfx::push_draw_command(DrawData{
       .pipeline = cache.pipelineRef,
-      .bindGroups = cache.bindGroups,
+      .textureBindGroup = cache.bindGroups.textureBindGroupHandle,
       .vertRange = vertRange,
       .idxRange = idxRange,
       .uniformRange = cache.uniformRange,
@@ -633,7 +639,8 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Rang
   });
 }
 
-static void handle_draw_unmerged(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Range vertRange) noexcept {
+static void handle_draw_unmerged(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8* vertexData,
+                                 gfx::Range vertRange) noexcept {
   ZoneScoped;
   u32 numIndices = 0;
   gfx::Range idxRange;
@@ -646,7 +653,7 @@ static void handle_draw_unmerged(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, g
     idxBuf.clear();
   }
 
-  push_gx_draw(prim, fmt, vtxCount, vertRange, idxRange, numIndices);
+  push_gx_draw(prim, fmt, vtxCount, vertexData, vertRange, idxRange, numIndices);
 }
 
 static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& reader) noexcept {
@@ -728,7 +735,7 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
     return;
   }
 
-  handle_draw_unmerged(prim, fmt, vtxCount, vertRange);
+  handle_draw_unmerged(prim, fmt, vtxCount, vertexData.data(), vertRange);
 }
 
 static void handle_draw(u8 cmd, ByteReader& reader) noexcept {
@@ -970,7 +977,7 @@ void handle_aurora(ByteReader& reader) noexcept {
     const auto vertexData = reader.take(totalVtxBytes);
     const gfx::Range vertRange = gfx::push_verts(vertexData.data(), vertexData.size(), 4);
     if (indexCount != 0) {
-      push_gx_draw(prim, fmt, vtxCount, vertRange, idxRange, indexCount);
+      push_gx_draw(prim, fmt, vtxCount, vertexData.data(), vertRange, idxRange, indexCount);
     }
   } else if (subCmd == GX_AURORA_DEBUG_GROUP_PUSH) {
     auto label = reader.read_string();
