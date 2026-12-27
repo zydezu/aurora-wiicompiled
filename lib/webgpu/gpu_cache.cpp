@@ -1,5 +1,6 @@
 #include <cstring>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -25,6 +26,8 @@ static sqlite3* db;
 static sqlite3_stmt* load_stmt;
 static sqlite3_stmt* store_stmt;
 static bool cache_broken;
+static bool reset_pending;
+static bool reset_attempted;
 static std::mutex cache_mutex;
 static std::vector<XXH128_hash_t> cache_keys_used;
 #if defined(AURORA_CACHE_USE_ZSTD)
@@ -32,15 +35,45 @@ static std::vector<uint8_t> compress_buffer;
 #endif
 
 constexpr int CACHE_SCHEMA = 2;
-// % of rows pruned to trigger a full VACUUM
-constexpr uint64_t VacuumPrunePercentThreshold = 25;
+constexpr uint64_t MinVacuumBytes = 64ull * 1024 * 1024;
 
 static std::filesystem::path cache_path() { return io::fs_path_from_string(g_config.cachePath) / "dawn_cache.db"; }
 
-static void init_abort() {
-  cache_broken = true;
+static void close_cache() {
+  sqlite3_finalize(load_stmt);
+  sqlite3_finalize(store_stmt);
+  load_stmt = nullptr;
+  store_stmt = nullptr;
   sqlite3_close(db);
   db = nullptr;
+  cache_keys_used.clear();
+}
+
+static bool damaged(int result) {
+  return result == SQLITE_CORRUPT || result == SQLITE_NOTADB;
+}
+
+static bool locked(int result) {
+  return result == SQLITE_BUSY || result == SQLITE_LOCKED;
+}
+
+// reset through sqlite so another instance keeps its locks on the same file
+static int reset_cache() {
+  if (reset_attempted) {
+    return SQLITE_ERROR;
+  }
+  Log.warn("Rebuilding damaged shader cache");
+  sqlite3_table_column_metadata(db, "main", "cache", nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+  int result = sqlite3_db_config(db, SQLITE_DBCONFIG_RESET_DATABASE, 1, nullptr);
+  if (result == SQLITE_OK) {
+    result = sqlite::exec(db, "VACUUM");
+    sqlite3_db_config(db, SQLITE_DBCONFIG_RESET_DATABASE, 0, nullptr);
+  }
+  if (!locked(result)) {
+    reset_pending = false;
+    reset_attempted = true;
+  }
+  return result;
 }
 
 static int check(int ret) {
@@ -51,19 +84,19 @@ static int check(int ret) {
   return ret;
 }
 
-static bool ensure_schema_up_to_date() {
+static int ensure_schema_up_to_date() {
   sqlite::Transaction tx(db, Log, true);
 
   if (!tx) {
     Log.error("Failed to open schema check transaction", sqlite3_errmsg(db));
-    return false;
+    return sqlite3_errcode(db);
   }
 
   auto ret = sqlite::exec(db, "CREATE TABLE IF NOT EXISTS aurora_schema(value INTEGER);");
 
   if (ret != SQLITE_OK) {
     Log.error("Failed to create schema table: {}", sqlite3_errmsg(db));
-    return false;
+    return ret;
   }
 
   bool match = false;
@@ -72,11 +105,11 @@ static bool ensure_schema_up_to_date() {
 
   if (ret != SQLITE_OK) {
     Log.error("Failed to check schema table: {}", sqlite3_errmsg(db));
-    return false;
+    return ret;
   }
 
   if (match) {
-    return true;
+    return SQLITE_OK;
   }
 
   cmd = fmt::format(
@@ -94,14 +127,14 @@ INSERT INTO aurora_schema VALUES ({});)",
 
   if (ret != SQLITE_OK) {
     Log.error("Failed to update schema: {}", sqlite3_errmsg(db));
-    return false;
+    return ret;
   }
 
   tx.commit();
-  return true;
+  return SQLITE_OK;
 }
 
-static bool cache_init_core() {
+static int cache_init_core() {
   Log.debug("SQLite version {}", sqlite3_libversion());
 
   std::string file = io::fs_path_to_string(cache_path());
@@ -110,24 +143,14 @@ static bool cache_init_core() {
 
   if (ret != SQLITE_OK) {
     Log.error("Failed to open database: {}", sqlite3_errmsg(db));
-    return false;
+    return ret;
   }
 
-  // Do not pass sizes or shader blobs from a damaged database to Dawn.
-  sqlite3_stmt* integrity = nullptr;
-  bool healthy = sqlite3_prepare_v2(db, "PRAGMA quick_check", -1, &integrity, nullptr) == SQLITE_OK;
-
-  if (healthy) {
-    healthy = sqlite3_step(integrity) == SQLITE_ROW;
-    const auto* message = healthy ? sqlite3_column_text(integrity, 0) : nullptr;
-    healthy = message && std::strcmp(reinterpret_cast<const char*>(message), "ok") == 0;
-  }
-
-  sqlite3_finalize(integrity);
-
-  if (!healthy) {
-    Log.warn("Ignoring damaged shader cache; shaders will be compiled normally");
-    return false;
+  if (reset_pending) {
+    ret = reset_cache();
+    if (ret != SQLITE_OK) {
+      return ret;
+    }
   }
 
   // WAL mode + NORMAL = no need for disk syncs, consistent but not durable is fine.
@@ -135,12 +158,12 @@ static bool cache_init_core() {
 
   if (ret != SQLITE_OK) {
     Log.error("Failed to set pragmas: {}", sqlite3_errmsg(db));
-    return false;
+    return ret;
   }
 
-  if (!ensure_schema_up_to_date()) {
-    Log.error("Failed to validate schema");
-    return false;
+  ret = ensure_schema_up_to_date();
+  if (ret != SQLITE_OK) {
+    return ret;
   }
 
   ret = sqlite3_prepare_v3(db, "SELECT value, size, compressed FROM cache WHERE key = ?", -1, SQLITE_PREPARE_PERSISTENT,
@@ -148,7 +171,7 @@ static bool cache_init_core() {
 
   if (ret != SQLITE_OK) {
     Log.error("Failed to prepare statement: {}", sqlite3_errmsg(db));
-    return false;
+    return ret;
   }
 
   ret = sqlite3_prepare_v3(db, "REPLACE INTO cache (key, value, size, compressed) VALUES (?, ?, ?, ?)", -1,
@@ -156,10 +179,10 @@ static bool cache_init_core() {
 
   if (ret != SQLITE_OK) {
     Log.error("Failed to prepare statement: {}", sqlite3_errmsg(db));
-    return false;
+    return ret;
   }
 
-  return true;
+  return SQLITE_OK;
 }
 
 static std::optional<uint64_t> select_uint64(const char* sql) {
@@ -234,13 +257,22 @@ static bool cache_init() {
     return false;
   }
 
+  if (reset_pending) {
+    close_cache();
+  }
   if (db) {
     return true;
   }
 
-  if (!cache_init_core()) {
-    Log.error("SQLite DB init failed");
-    init_abort();
+  int result = cache_init_core();
+  if (damaged(result) && !reset_attempted) {
+    close_cache();
+    reset_pending = true;
+    result = cache_init_core();
+  }
+  if (result != SQLITE_OK) {
+    close_cache();
+    cache_broken = !locked(result);
     return false;
   }
 
@@ -335,7 +367,7 @@ size_t load_from_cache(void const* key, size_t keySize, void* value, size_t valu
   } else {
     Log.error("Looking up cache key failed: {}", sqlite3_errmsg(db));
     sqlite3_reset(load_stmt);
-    cache_broken = true;
+    reset_pending = damaged(ret);
     return 0;
   }
 
@@ -377,18 +409,19 @@ void store_to_cache(void const* key, size_t keySize, void const* value, size_t v
     compress_buffer.resize(bound);
   }
 
-  const auto compressRet = ZSTD_compress(compress_buffer.data(), compress_buffer.size(), value, valueSize, 0);
-
+  // validate new payloads on demand, including those too small to compress
+  static const std::unique_ptr<ZSTD_CCtx, decltype(&ZSTD_freeCCtx)> context(ZSTD_createCCtx(), ZSTD_freeCCtx);
+  if (!context || ZSTD_isError(ZSTD_CCtx_setParameter(context.get(), ZSTD_c_checksumFlag, 1))) {
+    return;
+  }
+  const auto compressRet = ZSTD_compress2(context.get(), compress_buffer.data(), compress_buffer.size(), value, valueSize);
   if (ZSTD_isError(compressRet)) {
     Log.error("ZSTD compression error: {}", ZSTD_getErrorName(compressRet));
     return;
   }
-
-  if (compressRet < valueSize) {
-    storedValue = compress_buffer.data();
-    storedValueSize = compressRet;
-    compressed = 1;
-  }
+  storedValue = compress_buffer.data();
+  storedValueSize = compressRet;
+  compressed = 1;
 #endif
 
   const auto keyHash = XXH128(key, keySize, 0);
@@ -400,15 +433,13 @@ void store_to_cache(void const* key, size_t keySize, void const* value, size_t v
 
   const auto ret = sqlite3_step(store_stmt);
 
+  sqlite3_reset(store_stmt);
+  sqlite3_clear_bindings(store_stmt);
   if (ret != SQLITE_DONE) {
-    // Error or something
     Log.error("Failed to insert row: {}", sqlite3_errmsg(db));
+    reset_pending = damaged(ret);
     return;
   }
-
-  check(sqlite3_reset(store_stmt));
-  check(sqlite3_bind_null(store_stmt, 2));
-  check(sqlite3_bind_null(store_stmt, 4));
 
   tx.commit();
   cache_keys_used.push_back(keyHash);
@@ -426,7 +457,6 @@ void cache_prune() {
     return;
   }
 
-  uint64_t totalRows = 0;
   sqlite3_int64 deletedRows = 0;
   {
     sqlite::Transaction tx(db, Log, true);
@@ -440,14 +470,6 @@ void cache_prune() {
       return;
     }
 
-    const auto totalRowsResult = select_uint64("SELECT COUNT(*) FROM cache");
-
-    if (!totalRowsResult) {
-      return;
-    }
-
-    totalRows = *totalRowsResult;
-
     const auto ret = sqlite::exec(db,
                                   "DELETE FROM cache "
                                   "WHERE NOT EXISTS ("
@@ -455,6 +477,7 @@ void cache_prune() {
                                   ")");
 
     if (ret != SQLITE_OK) {
+      reset_pending = damaged(ret);
       Log.error("Failed to prune dawn cache rows: {}", sqlite3_errmsg(db));
       return;
     }
@@ -471,8 +494,11 @@ void cache_prune() {
 
   Log.info("Pruned {} stale Dawn cache entries", deletedRows);
 
-  // VACUUM if we removed at least 25% of the rows
-  if (totalRows != 0 && static_cast<uint64_t>(deletedRows) * 100ull >= totalRows * VacuumPrunePercentThreshold) {
+  // a few large blobs can account for most of the file
+  const auto freePages = select_uint64("PRAGMA freelist_count").value_or(0);
+  const auto pages = select_uint64("PRAGMA page_count").value_or(0);
+  const auto pageSize = select_uint64("PRAGMA page_size").value_or(0);
+  if (pages && freePages * 4 >= pages && freePages * pageSize >= MinVacuumBytes) {
     if (const auto ret = sqlite::exec(db, "VACUUM;"); ret != SQLITE_OK) {
       Log.warn("Failed to vacuum dawn cache after pruning: {}", sqlite3_errmsg(db));
       return;
@@ -488,22 +514,10 @@ void cache_shutdown() {
 #if defined(AURORA_CACHE_USE_ZSTD)
   compress_buffer.clear();
 #endif
-  cache_keys_used.clear();
-
-  if (load_stmt != nullptr) {
-    check(sqlite3_finalize(load_stmt));
-    load_stmt = nullptr;
-  }
-
-  if (store_stmt != nullptr) {
-    check(sqlite3_finalize(store_stmt));
-    store_stmt = nullptr;
-  }
-
-  if (db != nullptr) {
-    check(sqlite3_close(db));
-    db = nullptr;
-  }
+  close_cache();
+  cache_broken = false;
+  reset_pending = false;
+  reset_attempted = false;
 }
 
 } // namespace aurora::webgpu

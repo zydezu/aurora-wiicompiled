@@ -350,6 +350,17 @@ ShaderInfo build_shader_info(const ShaderConfig& config) noexcept {
     }
   }
 
+  // a texgen can consume a color even when no tev stage reads it directly
+  for (int i = 0; i < info.sampledTexCoords.size(); ++i) {
+    if (!info.sampledTexCoords.test(i)) {
+      continue;
+    }
+    const auto src = config.tcgs[i].src;
+    if (src == GX_TG_COLOR0 || src == GX_TG_COLOR1) {
+      info.sampledColorChannels.set(src - GX_TG_COLOR0);
+    }
+  }
+
   info.uniformSize += info.loadsTevReg.count() * sizeof(Vec4<float>);
   for (int i = 0; i < info.sampledColorChannels.size(); ++i) {
     if (info.sampledColorChannels.test(i)) {
@@ -553,6 +564,8 @@ gfx::Range build_uniform(const ShaderInfo& info) noexcept {
   }
   ByteBuffer buf{mapped.data(), mapped.size()};
   fill_uniform(buf, info);
+  // The mapping is not cleared and uniformSize is an aligned upper bound, so clear what fill_uniform left.
+  std::memset(mapped.data() + buf.size(), 0, mapped.size() - buf.size());
   range.size = static_cast<uint32_t>(buf.size());
   return range;
 }

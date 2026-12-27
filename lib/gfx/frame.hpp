@@ -11,11 +11,19 @@ namespace aurora::gfx::detail {
 // that frame's presents across the next retrace period, and with two the producer could not begin
 // the frame after next until then, stalling the game thread for most of its frame budget.
 inline constexpr size_t FrameSlotCount = 3;
-inline constexpr size_t StagingBufferCount = FrameSlotCount + 3;
-inline constexpr uint64_t StagingBufferSize = UniformBufferSize + VertexBufferSize + IndexBufferSize +
-                                              StorageBufferSize + (UseTextureBuffer ? TextureUploadSize : 0);
+// Frames whose staging may be in use at once, the ones the GPU has yet to finish included. The producer waits past
+// this, which bounds the staging pool.
+inline constexpr size_t StagingFrameCount = FrameSlotCount + 3;
+// Frame staging is paged into pooled mapped buffers of this size (a power of two).
+inline constexpr size_t StagingChunkSize = 512 * 1024;
+// Chunks created up front. The pool never shrinks below their total size.
+inline constexpr size_t StagingWarmChunks = 48;
+// Surplus buffers are freed once this many frames went by without needing them.
+inline constexpr uint64_t StagingIdleFrames = 300;
 
-const wgpu::Buffer& staging_buffer(size_t slot);
+// Takes a mapped buffer of at least `size` bytes from the pool, creating one when none is free. `data` is null if it
+// could not be mapped.
+StagingBuffer acquire_staging_buffer(size_t size);
 
 struct RegisteredDrawType {
   DrawCallback draw = nullptr;

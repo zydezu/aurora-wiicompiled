@@ -91,7 +91,7 @@ Range push_indices(ArrayRef<T> data, size_t alignment) {
   return push_indices(reinterpret_cast<const uint8_t*>(data.data()), data.size() * sizeof(T), alignment);
 }
 Range push_uniform(const uint8_t* data, size_t length);
-// Reserves uniform space to be written later in this frame.
+// Reserves contiguous uniform space, writable until the frame ends.
 std::pair<std::span<uint8_t>, Range> map_uniform(size_t length);
 // Whether `count` more aligned uniform blocks of `length` bytes fit while leaving `reserve` bytes free.
 bool uniform_space_available(size_t length, size_t count, size_t reserve) noexcept;
@@ -99,6 +99,10 @@ template <typename T>
 Range push_uniform(const T& data) {
   return push_uniform(reinterpret_cast<const uint8_t*>(&data), sizeof(T));
 }
+// Whether a draw needing up to these many bytes fits in the rest of this frame's staging buffers.
+// `storageAllocations` separate storage pushes each pay the storage alignment.
+bool draw_space_available(size_t vertBytes, size_t indexBytes, size_t storageBytes, size_t storageAllocations,
+                          size_t uniformBytes) noexcept;
 Range push_storage(const uint8_t* data, size_t length);
 template <typename T>
 Range push_storage(ArrayRef<T> data) {
@@ -108,7 +112,6 @@ template <typename T>
 Range push_storage(const T& data) {
   return push_storage(reinterpret_cast<const uint8_t*>(&data), sizeof(T));
 }
-Range push_texture_data(const uint8_t* data, uint32_t bytesPerRow, uint32_t rowsPerImage);
 
 template <typename DrawData>
 void push_draw_command(DrawData data);

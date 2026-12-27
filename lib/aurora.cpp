@@ -210,6 +210,8 @@ constexpr std::array<AuroraBackend, 0> PreferredBackendOrder{};
 #endif
 
 bool g_initialFrame = false;
+// Graphics setup can fail before the renderer exists; shutdown must not tear down what never started.
+bool g_gxInitialized = false;
 
 constexpr const char* backend_name(AuroraBackend backend) noexcept {
   switch (backend) {
@@ -336,7 +338,14 @@ AuroraInfo initialize(int argc, char* argv[], const AuroraConfig& config) noexce
   }
 
   if (!windowCreated) {
-    if (firstGraphicsError.empty()) {
+    if (const auto cpuAdapter = webgpu::ignored_cpu_adapter(); !cpuAdapter.empty()) {
+      // Only a software renderer (llvmpipe inside a Flatpak without the host's GPU driver) was found.
+      firstGraphicsError = fmt::format(
+          "No graphics card driver is available; only the software renderer {} was found. Install or update "
+          "your GPU driver. When running inside Flatpak, also install the Flatpak GL driver extension that "
+          "matches your host driver.",
+          cpuAdapter);
+    } else if (firstGraphicsError.empty()) {
       firstGraphicsError = "No supported graphics backend is available";
     }
     SDL_SetError("%s", firstGraphicsError.c_str());
@@ -395,6 +404,9 @@ AuroraInfo initialize(int argc, char* argv[], const AuroraConfig& config) noexce
   rmlui::initialize(size);
 #endif
 
+#ifdef AURORA_ENABLE_GX
+  g_gxInitialized = true;
+#endif
   g_initialFrame = true;
   g_config.desiredBackend = selectedBackend;
   return {
@@ -410,21 +422,24 @@ void shutdown() noexcept {
   video::shutdown();
   audio::shutdown();
 #ifdef AURORA_ENABLE_GX
-  gx::fifo::shutdown();
-  gfx::render_worker::synchronize();
+  if (g_gxInitialized) {
+    g_gxInitialized = false;
+    gx::fifo::shutdown();
+    gfx::render_worker::synchronize();
 #ifdef AURORA_ENABLE_RMLUI
-  rmlui::shutdown();
+    rmlui::shutdown();
 #endif
-  g_metalfxSlots = {};
-  g_metalfxPendingOutput = nullptr;
-  g_metalfxNextSlot = 0;
-  g_metalfxFailed = false;
-  g_metalfxRequested.store(false);
-  g_metalfxSupported.store(false);
-  g_metalfxStatus.store(AURORA_METALFX_DISABLED);
-  imgui::shutdown();
-  gfx::shutdown();
-  webgpu::shutdown();
+    g_metalfxSlots = {};
+    g_metalfxPendingOutput = nullptr;
+    g_metalfxNextSlot = 0;
+    g_metalfxFailed = false;
+    g_metalfxRequested.store(false);
+    g_metalfxSupported.store(false);
+    g_metalfxStatus.store(AURORA_METALFX_DISABLED);
+    imgui::shutdown();
+    gfx::shutdown();
+    webgpu::shutdown();
+  }
 #endif
   gamepad::shutdown();
   window::shutdown();
@@ -536,6 +551,8 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
                      const gfx::InterpolationReplay& replay) {
     const auto presentMode = webgpu::g_graphicsConfig.surfaceConfiguration.presentMode;
     const bool blockingPresent = presentMode == wgpu::PresentMode::Fifo || presentMode == wgpu::PresentMode::FifoRelaxed;
+    // A headless window never reaches the screen: render and submit as usual, but skip the acquire, blit and present.
+    const bool headless = window::is_headless();
     // The last present's Present call time, for the vblank pacer.
     uint64_t lastPresentCallNanos = 0;
     // `presentAt` is when the image should reach the surface (0: immediately). All GPU work,
@@ -545,6 +562,7 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
     const auto present = [&](wgpu::CommandEncoder& encoder, bool finalPresent, bool show, uint64_t presentAt,
                              bool reportNativeReady, uint64_t contentNanos) {
       lastPresentCallNanos = 0;
+      show = show && !headless;
       if (show && blockingPresent) {
         const wgpu::CommandBufferDescriptor sceneDescriptor{.label = "Scene command buffer"};
         const auto sceneCommands = encoder.Finish(&sceneDescriptor);
@@ -573,9 +591,15 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
           acquireStartNanos = acquireStart;
           surfaceStatus = surfaceTexture.status;
 
-          if (surfaceStatus == wgpu::SurfaceGetCurrentTextureStatus::SuccessOptimal) {
+          // A suboptimal texture can still be presented; the swapchain is rebuilt afterwards.
+          if (surfaceStatus == wgpu::SurfaceGetCurrentTextureStatus::SuccessOptimal ||
+              surfaceStatus == wgpu::SurfaceGetCurrentTextureStatus::SuccessSuboptimal) {
             currentTexture = std::move(surfaceTexture.texture);
             currentView = currentTexture.CreateView();
+          }
+          if (surfaceStatus == wgpu::SurfaceGetCurrentTextureStatus::SuccessSuboptimal) {
+            Log.info("Surface texture is SuccessSuboptimal, reconfiguring swapchain");
+            window::push_custom_event(window::CustomEvent::RefreshSurface);
           }
         }
       }
@@ -638,7 +662,7 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
           pass.End();
         }
 
-        {
+        if (imguiDrawData) {
           const std::array attachments{
               wgpu::RenderPassColorAttachment{
                   .view = currentView,
@@ -694,7 +718,8 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
         {
           window::SurfaceLock surfaceLock;
 
-          if (window::is_presentable()) {
+          // Another thread may have released the surface since it was checked above.
+          if (window::is_presentable() && g_surface) {
             presentCallNanos = gfx::presentation::now_nanos();
             status = g_surface.Present();
             surfaceWaitNanos += gfx::presentation::now_nanos() - presentCallNanos;
@@ -718,7 +743,6 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
         case wgpu::SurfaceGetCurrentTextureStatus::Timeout:
           Log.warn("Surface texture acquisition timed out");
           break;
-        case wgpu::SurfaceGetCurrentTextureStatus::SuccessSuboptimal:
         case wgpu::SurfaceGetCurrentTextureStatus::Outdated:
           Log.info("Surface texture is {}, reconfiguring swapchain", magic_enum::enum_name(surfaceStatus));
           window::push_custom_event(window::CustomEvent::RefreshSurface);
@@ -729,7 +753,8 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
           break;
         case wgpu::SurfaceGetCurrentTextureStatus::Error:
           Log.warn("Surface texture is {}, dropping surface", magic_enum::enum_name(surfaceStatus));
-          g_surface = {};
+          // Other threads read and reconfigure the surface under the surface lock.
+          webgpu::drop_surface();
           break;
         default:
           if (!window::is_presentable()) {
@@ -899,7 +924,8 @@ bool aurora_begin_frame_gx() { return aurora::begin_frame_gx(); }
 
 AuroraImguiFrame* aurora_end_frame_window() {
 #ifdef AURORA_ENABLE_GX
-  return new AuroraImguiFrame{aurora::imgui::freeze()};
+  auto drawData = aurora::imgui::freeze();
+  return drawData ? new AuroraImguiFrame{std::move(drawData)} : nullptr;
 #else
   return nullptr;
 #endif

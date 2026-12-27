@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include "gfx/frame.hpp"
 #include "gfx/frame_packet.hpp"
 #include "gfx/lru_cache.hpp"
 #include "gfx/readback/readback.hpp"
@@ -9,7 +10,9 @@
 #include "webgpu/gpu.hpp"
 
 #include <algorithm>
+#include <array>
 #include <memory>
+#include <vector>
 
 namespace aurora::gfx {
 namespace {
@@ -30,7 +33,7 @@ protected:
     webgpu::g_depthBuffer.size = {640, 480, 1};
     webgpu::g_depthBuffer.format = DepthFormat;
     detail::testing::suppress_render_worker(true);
-    detail::begin_recording(frame, 0);
+    begin_frame();
   }
 
   void TearDown() override {
@@ -56,7 +59,19 @@ protected:
     finish();
     detail::end_recording();
     frame = {};
+    begin_frame();
+  }
+
+  void begin_frame() {
+    // Every finished frame writes uniforms.
+    frame.uniforms.chunks = {staging_chunk(uniformMemory)};
     detail::begin_recording(frame, 0);
+  }
+
+  // A staging chunk in plain memory, as there is no device to map one from.
+  static detail::StagingBuffer staging_chunk(std::vector<uint8_t>& memory) {
+    memory.resize(detail::StagingChunkSize);
+    return {.data = memory.data(), .size = memory.size()};
   }
 
   void copy_current_offscreen() {
@@ -73,9 +88,60 @@ protected:
         std::ranges::count_if(frame.renderPasses, [](const auto& pass) { return pass.label.starts_with("EFB"); }));
   }
 
+  std::vector<uint8_t> uniformMemory;
   detail::FramePacket frame;
   bool recordingActive = true;
 };
+
+TEST(GfxStorage, WrapReservesAFullFrame) {
+  constexpr uint32_t lastBase = DeviceStorageSize - StorageBufferSize;
+  EXPECT_EQ(detail::next_storage_base(0, 257, 256), 512u);
+  EXPECT_EQ(detail::next_storage_base(lastBase - 256, 1, 256), lastBase);
+  EXPECT_EQ(detail::next_storage_base(lastBase, 0, 256), lastBase);
+  EXPECT_EQ(detail::next_storage_base(lastBase, 1, 256), 0u);
+}
+
+TEST_F(GfxRecordingTest, StorageOffsetsAreAbsoluteAndCopySizesStayLocal) {
+  std::vector<uint8_t> memory;
+  frame.storage.chunks = {staging_chunk(memory)};
+  frame.storageBase = 4096;
+  const uint32_t value = 42;
+  EXPECT_EQ(push_storage(value).offset, 4096u);
+  EXPECT_EQ(push_storage(value).offset, 4352u);
+  finish();
+  ASSERT_FALSE(frame.ops.empty());
+  EXPECT_EQ(frame.storage.size, 260u);
+  detail::end_recording();
+  recordingActive = false;
+  EXPECT_EQ(frame.stats.lastStorageSize, 260u);
+}
+
+TEST_F(GfxRecordingTest, PushSplitsAcrossChunksWithoutPadding) {
+  std::array<std::vector<uint8_t>, 2> memory;
+  frame.verts.chunks = {staging_chunk(memory[0]), staging_chunk(memory[1])};
+  frame.verts.size = detail::StagingChunkSize - 3;
+  const std::array<uint8_t, 8> data{1, 2, 3, 4, 5, 6, 7, 8};
+  // Merged draws append unaligned and need the exact next offset.
+  EXPECT_EQ(push_verts(data.data(), data.size(), 0).offset, detail::StagingChunkSize - 3);
+  EXPECT_EQ(frame.verts.size, detail::StagingChunkSize + 5);
+  EXPECT_TRUE(std::equal(data.begin(), data.begin() + 3, memory[0].end() - 3));
+  EXPECT_TRUE(std::equal(data.begin() + 3, data.end(), memory[1].begin()));
+}
+
+TEST_F(GfxRecordingTest, MappedUniformsNeverStraddleChunks) {
+  std::vector<uint8_t> memory;
+  frame.uniforms.chunks.push_back(staging_chunk(memory));
+  frame.uniforms.size = detail::StagingChunkSize - 256;
+  const auto [mapped, range] = map_uniform(512);
+  EXPECT_EQ(range.offset, detail::StagingChunkSize);
+  EXPECT_EQ(mapped.data(), memory.data());
+
+  // The skipped tail counts against the space left.
+  frame.uniforms.size = UniformBufferSize - detail::StagingChunkSize - 256;
+  EXPECT_TRUE(uniform_space_available(512, 1, detail::StagingChunkSize - 512));
+  EXPECT_FALSE(uniform_space_available(512, 1, detail::StagingChunkSize - 256));
+  frame.uniforms.size = 0;
+}
 
 TEST_F(GfxRecordingTest, CreateRestoreReturnsToEfb) {
   seed(320, 180);

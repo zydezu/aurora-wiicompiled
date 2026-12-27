@@ -1,6 +1,8 @@
 #include "command_processor.hpp"
 
+#include "../gfx/presentation.hpp"
 #include "../gfx/recording.hpp"
+#include "../gfx/resources.hpp"
 #include "../internal.hpp"
 #include "dolphin/gd/GDGeometry.h"
 #include "dolphin/gx/GXAurora.h"
@@ -12,11 +14,14 @@
 #include "shader_info.hpp"
 #include "texture.hpp"
 
+#include <absl/container/flat_hash_map.h>
+#include <aurora/dl.hpp>
 #include <tracy/Tracy.hpp>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <numeric>
 #include <span>
 #include <vector>
 
@@ -24,77 +29,67 @@ namespace aurora::gx::fifo {
 namespace {
 constexpr Module Log{"aurora::gx::fifo"};
 
+// Each primitive uses a prefix of one immutable index sequence. Keep the CPU copy
+// for merged draws, whose later vertices need rebased indices.
+struct IndexPatterns {
+  std::vector<u16> indices;
+  u32 quads, fan, strip, lines;
+
+  IndexPatterns() {
+    indices.reserve(8 * (size_t{1} << 16));
+    const auto append = [this](u16 a, u16 b, u16 c) { indices.insert(indices.end(), {a, b, c}); };
+    const auto begin = [this] {
+      if (indices.size() % 2 != 0) {
+        indices.push_back(0);
+      }
+      return static_cast<u32>(indices.size());
+    };
+    quads = begin();
+    dl::expand_triangles(GX_QUADS, 65532, append);
+    append(65532, 65533, 65534);
+    fan = begin();
+    dl::expand_triangles(GX_TRIANGLEFAN, UINT16_MAX, append);
+    strip = begin();
+    dl::expand_triangles(GX_TRIANGLESTRIP, UINT16_MAX, append);
+    lines = begin();
+    indices.insert(indices.end(), {0, 1, 3, 3, 2, 0});
+  }
+
+  std::span<const u16> pattern(GXPrimitive prim, u16 vertices) const {
+    switch (prim) {
+    case GX_QUADS:
+      return {indices.data() + quads, size_t(vertices / 4) * 6 + (vertices % 4 == 3 ? 3 : 0)};
+    case GX_TRIANGLEFAN:
+    case GX_TRIANGLESTRIP:
+      return {indices.data() + (prim == GX_TRIANGLEFAN ? fan : strip), (size_t(vertices) - 2) * 3};
+    case GX_LINES:
+    case GX_LINESTRIP:
+    case GX_POINTS:
+      return {indices.data() + lines, 6};
+    default:
+      FATAL("unsupported primitive type {}", static_cast<u32>(prim));
+    }
+  }
+};
+
+const IndexPatterns& index_patterns() {
+  static const IndexPatterns patterns;
+  return patterns;
+}
+
 u32 prepare_idx_buffer(ByteBuffer& buf, GXPrimitive prim, u16 vtxStart, u16 vtxCount) noexcept {
-	if (prim == GX_LINES || prim == GX_LINESTRIP || prim == GX_POINTS) {
-		constexpr std::array<u16, 6> indices{0, 1, 3, 3, 2, 0};
-		buf.append(indices);
-		return indices.size();
-	}
-
-	struct Pattern {
-		std::vector<u16> indices;
-		u32 vertices = 0;
-	};
-	static std::array<Pattern, 4> patterns;
-	size_t slot;
-	u32 count;
-	if (prim == GX_QUADS) {
-		slot = 0;
-		count = (u32(vtxCount) / 4) * 6 + (vtxCount % 4 == 3 ? 3 : 0);
-	} else if (prim == GX_TRIANGLES) {
-		slot = 1;
-		count = vtxCount - vtxCount % 3;
-	} else if (prim == GX_TRIANGLEFAN) {
-		slot = 2;
-		count = vtxCount;
-		if (vtxCount > 3) {
-			count = (u32(vtxCount) - 2) * 3;
-		}
-	} else if (prim == GX_TRIANGLESTRIP) {
-		slot = 3;
-		count = vtxCount;
-		if (vtxCount > 3) {
-			count = (u32(vtxCount) - 2) * 3;
-		}
-	} else {
-		FATAL("unsupported primitive type {}", static_cast<u32>(prim));
-	}
-
-	if (count == 0) {
-		return 0;
-	}
-
-	auto& pattern = patterns[slot];
-	if (pattern.vertices < vtxCount) {
-		pattern.indices.reserve(count);
-		for (u32 v = pattern.vertices; v < vtxCount; ++v) {
-			if (prim == GX_QUADS) {
-				pattern.indices.insert(pattern.indices.end(), {u16(v), u16(v + 1), u16(v + 2),
-					u16(v + 2), u16(v + 3), u16(v)});
-				v += 3;
-				pattern.vertices = v + 1;
-			} else if (prim == GX_TRIANGLES || v < 3) {
-				pattern.indices.push_back(static_cast<u16>(v));
-			} else if (prim == GX_TRIANGLEFAN) {
-				pattern.indices.insert(pattern.indices.end(), {0, u16(v - 1), u16(v)});
-			} else if ((v & 1) == 0) {
-				pattern.indices.insert(pattern.indices.end(), {u16(v - 2), u16(v - 1), u16(v)});
-			} else {
-				pattern.indices.insert(pattern.indices.end(), {u16(v - 1), u16(v - 2), u16(v)});
-			}
-		}
-		pattern.vertices = std::max(pattern.vertices, u32(vtxCount));
-	}
-
-	const size_t offset = buf.size();
-	buf.append(pattern.indices.data(), count * sizeof(u16));
-	if (vtxStart != 0) {
-		auto* indices = reinterpret_cast<u16*>(buf.data() + offset);
-		for (u32 i = 0; i < count; ++i) {
-			indices[i] = static_cast<u16>(indices[i] + vtxStart);
-		}
-	}
-	return count;
+  const size_t offset = buf.size();
+  if (prim == GX_TRIANGLES) {
+    buf.append_uninitialized(vtxCount * sizeof(u16));
+    auto* out = reinterpret_cast<u16*>(buf.data() + offset);
+    std::iota(out, out + vtxCount, vtxStart);
+    return vtxCount;
+  }
+  const auto pattern = index_patterns().pattern(prim, vtxCount);
+  buf.append_uninitialized(pattern.size_bytes());
+  auto* out = reinterpret_cast<u16*>(buf.data() + offset);
+  std::transform(pattern.begin(), pattern.end(), out, [vtxStart](u16 i) { return u16(i + vtxStart); });
+  return static_cast<u32>(pattern.size());
 }
 
 // GX FIFO opcodes - use CP_ prefix to avoid clashing with GXCommandList.h macros
@@ -151,6 +146,41 @@ struct DrawCache {
   bool interpRecorded = false;
 };
 DrawCache sDrawCache;
+
+// Device offsets remain valid until the storage buffer wraps or the vertex cache is invalidated.
+struct StagedArray {
+  u32 size = 0;
+  uint64_t generation = AURORA_GUEST_WRITE_UNTRACKED;
+  gfx::Range range{};
+};
+absl::flat_hash_map<const void*, StagedArray> sStagedArrays;
+
+// Reuses the staged copy of `array` when the guest has not written to it since. The
+// generation sums granule counters, so it is compared over the exact staged span.
+void resolve_staged_array(AttrArray& array) noexcept {
+  if (array.cachedRange.size != 0 || sStagedArrays.empty()) {
+    return;
+  }
+  const auto it = sStagedArrays.find(array.data);
+  if (it == sStagedArrays.end() || array.size > it->second.size) {
+    return;
+  }
+  const uint64_t generation = gfx::presentation::guest_write_generation(array.data, it->second.size);
+  if (generation == AURORA_GUEST_WRITE_UNTRACKED || generation != it->second.generation) {
+    sStagedArrays.erase(it);
+    return;
+  }
+  array.cachedRange = it->second.range;
+}
+
+void stage_array(AttrArray& array) noexcept {
+  // Read the generation before copying, so a write racing the copy restages next time.
+  const uint64_t generation = gfx::presentation::guest_write_generation(array.data, array.size);
+  array.cachedRange = gfx::push_storage(static_cast<const uint8_t*>(array.data), array.size);
+  if (generation != AURORA_GUEST_WRITE_UNTRACKED && array.cachedRange.size != 0) {
+    sStagedArrays.insert_or_assign(array.data, StagedArray{array.size, generation, array.cachedRange});
+  }
+}
 // Uniform block of the draw being recorded for interpolation, in memory it can read back.
 ByteBuffer sInterpolationUniform;
 
@@ -260,6 +290,38 @@ gfx::Range push_fog_range_lut(const FogRangeLutKey& key) {
   return gfx::push_storage(reinterpret_cast<const u8*>(lut.data()), lut.size() * sizeof(f32));
 }
 
+// Room for a fog range LUT (one float per pixel column) pushed alongside a draw.
+constexpr size_t FogRangeLutReserve = 16384 * sizeof(f32);
+
+// The staging buffers have a fixed size per frame. A frame that would overflow them skips its remaining
+// large draws and renders incomplete, instead of aborting the process.
+bool draw_fits_staging(size_t vertBytes, size_t indexBytes) noexcept {
+  size_t storageBytes = FogRangeLutReserve;
+  size_t storageAllocations = 1;
+  auto& state = g_gxState;
+  for (int i = GX_VA_POS; i <= GX_VA_TEX7; ++i) {
+    if (state.vtxDesc[i] != GX_INDEX8 && state.vtxDesc[i] != GX_INDEX16) {
+      continue;
+    }
+    // Arrays already staged this frame need no new storage.
+    auto& array = state.arrays[i];
+    resolve_staged_array(array);
+    if (array.cachedRange.size == 0) {
+      storageBytes += array.size;
+      ++storageAllocations;
+    }
+  }
+  // gfx::finish() appends one more uniform block of zeroes after the frame's last draw.
+  if (gfx::draw_space_available(vertBytes, indexBytes, storageBytes, storageAllocations, 2 * MaxUniformSize)) {
+    return true;
+  }
+  static u64 sSkippedDraws = 0;
+  if (sSkippedDraws++ % 1000 == 0) {
+    Log.warn("The frame's staging buffers are full; skipping draws ({} skipped so far)", sSkippedDraws);
+  }
+  return false;
+}
+
 u8 line_mode_for_prim(GXPrimitive prim) noexcept {
   switch (prim) {
   case GX_LINES:
@@ -355,9 +417,7 @@ ProcessResult process(const u8* data, u32 size) noexcept {
     }
 
     case CP_CMD_INVAL_VTX: {
-      for (auto& array : g_gxState.arrays) {
-        array.cachedRange = {};
-      }
+      clear_staged_arrays();
       g_gxState.dirty |= DirtyImmediates;
       break;
     }
@@ -498,8 +558,9 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
       continue;
     }
     auto& array = state.arrays[i];
+    resolve_staged_array(array);
     if (array.cachedRange.size == 0) {
-      array.cachedRange = gfx::push_storage(static_cast<const uint8_t*>(array.data), array.size);
+      stage_array(array);
     }
     immediates.arrayStart[i - GX_VA_POS] = array.cachedRange.offset;
   }
@@ -573,17 +634,11 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
 
       const HashType drawShape = static_cast<HashType>(vtxCount) | (static_cast<HashType>(prim) << 16) |
                                  (static_cast<HashType>(fmt) << 24);
-      const HashType pipelineSignature = xxh3_hash(cache.pipelineRef, drawShape);
-      const HashType textureSignature = xxh3_hash(cache.bindGroups.textureBindGroup);
-      const HashType material =
-          xxh3_hash(usage.topologySignature, xxh3_hash(cache.bindGroups.textureBindGroup, pipelineSignature));
       const auto ranges = record_interpolation_draw(
-          FrameInterpolationDrawIdentity{
-              .combined = xxh3_hash(draw_geometry_signature(vertices, vtxCount, vtxStride), material),
-              .pipeline = pipelineSignature,
-              .texture = textureSignature,
-              .matrixTopology = usage.topologySignature,
-          },
+          make_interpolation_draw_identity(draw_geometry_signature(vertices, vtxCount, vtxStride),
+                                           xxh3_hash(cache.pipelineRef, drawShape),
+                                           xxh3_hash(cache.bindGroups.textureBindGroup),
+                                           usage.topologySignature),
           projection, usage.mask,
           InterpolatedUniformLayout{
               .sourceUniformData = uniformData,
@@ -646,11 +701,11 @@ static void handle_draw_unmerged(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, c
   gfx::Range idxRange;
 
   if (prim != GX_TRIANGLES) {
-    ZoneScopedN("build idx buffer");
-    static ByteBuffer idxBuf;
-    numIndices = prepare_idx_buffer(idxBuf, prim, 0, vtxCount);
-    idxRange = gfx::push_indices(idxBuf.data(), idxBuf.size(), 4);
-    idxBuf.clear();
+    const auto& patterns = index_patterns();
+    const auto indices = patterns.pattern(prim, vtxCount);
+    numIndices = static_cast<u32>(indices.size());
+    idxRange.offset = static_cast<u32>(gfx::IndexBufferSize + (indices.data() - patterns.indices.data()) * sizeof(u16));
+    idxRange.size = static_cast<u32>(indices.size_bytes());
   }
 
   push_gx_draw(prim, fmt, vtxCount, vertexData, vertRange, idxRange, numIndices);
@@ -693,6 +748,21 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
   const bool canMerge = lastDraw != nullptr && lastDraw->instanceCount == 1 &&
                         u32(lastDraw->vtxCount) + vtxCount <= 0xffff;
 
+  const bool staticIndices = canMerge && lastDraw->idxRange.offset >= gfx::IndexBufferSize;
+  size_t indexBytes = 0;
+  if (canMerge && (lastDraw->indexCount != 0 || prim != GX_TRIANGLES)) {
+    indexBytes = size_t{3} * vtxCount * sizeof(u16);
+    if (staticIndices) {
+      indexBytes += lastDraw->idxRange.size;
+    } else if (lastDraw->indexCount == 0) {
+      indexBytes += lastDraw->vtxCount * sizeof(u16);
+    }
+  }
+  if (!draw_fits_staging(totalVtxBytes, indexBytes)) {
+    reader.skip(totalVtxBytes);
+    return;
+  }
+
   // Push raw vertex data to buffer. Merged draws must remain contiguous with the previous range.
   const auto vertexData = reader.take(totalVtxBytes);
   gfx::Range vertRange = gfx::push_verts(vertexData.data(), vertexData.size(), canMerge ? 0 : 4);
@@ -702,6 +772,11 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
     u32 numIndices = 0;
     gfx::Range idxRange;
     static ByteBuffer idxBuf;
+    if (staticIndices) {
+      const auto first = (lastDraw->idxRange.offset - gfx::IndexBufferSize) / sizeof(u16);
+      idxBuf.append(index_patterns().indices.data() + first, lastDraw->idxRange.size);
+      lastDraw->idxRange = {};
+    }
     const bool hadIndexRange = lastDraw->idxRange.size != 0;
     if (lastDraw->indexCount == 0 && prim != GX_TRIANGLES) {
       // Generate triangle index buffer for previous draw
@@ -964,9 +1039,6 @@ void handle_aurora(ByteReader& reader) noexcept {
     AURORA_ASSERT(prim == GX_TRIANGLES, "GX_AURORA_DRAW_INDEXED: primitive must be GX_TRIANGLES, got {}",
                   static_cast<u32>(prim));
     const size_t idxBytes = static_cast<size_t>(indexCount) * sizeof(u16);
-    // Index data is always host-endian; push it to the GPU buffer as-is
-    const auto indexData = reader.take(idxBytes);
-    const gfx::Range idxRange = gfx::push_indices(indexData.data(), indexData.size(), 4);
     u32 vtxSize;
     if (g_gxState.lastVtxFmt == fmt) {
       vtxSize = g_gxState.lastVtxSize;
@@ -974,6 +1046,14 @@ void handle_aurora(ByteReader& reader) noexcept {
       vtxSize = calc_vtx_size(fmt);
     }
     const u32 totalVtxBytes = vtxCount * vtxSize;
+    if (!draw_fits_staging(totalVtxBytes, idxBytes)) {
+      reader.skip(idxBytes);
+      reader.skip(totalVtxBytes);
+      return;
+    }
+    // Index data is always host-endian; push it to the GPU buffer as-is
+    const auto indexData = reader.take(idxBytes);
+    const gfx::Range idxRange = gfx::push_indices(indexData.data(), indexData.size(), 4);
     const auto vertexData = reader.take(totalVtxBytes);
     const gfx::Range vertRange = gfx::push_verts(vertexData.data(), vertexData.size(), 4);
     if (indexCount != 0) {
@@ -994,11 +1074,20 @@ void handle_aurora(ByteReader& reader) noexcept {
   }
 }
 
+std::span<const u16> static_indices() noexcept { return index_patterns().indices; }
+
 void clear_draw_cache() noexcept {
   sDrawCache.bindGeneration = 0;
   sDrawCache.uniformRange = {};
   sDrawCache.fogRange = {};
   sDrawCache.hasFogRange = false;
+}
+
+void clear_staged_arrays() noexcept {
+  for (auto& array : g_gxState.arrays) {
+    array.cachedRange = {};
+  }
+  sStagedArrays.clear();
 }
 
 } // namespace aurora::gx::fifo

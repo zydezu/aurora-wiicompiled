@@ -18,6 +18,12 @@ if (NOT TARGET gtest)
   FetchContent_MakeAvailable(googletest)
 endif ()
 
+if(WIN32 AND TARGET usb-1.0)
+  add_executable(windows_device_filter_tests windows_device_filter_test.cpp)
+  target_link_libraries(windows_device_filter_tests PRIVATE gtest_main)
+  gtest_discover_tests(windows_device_filter_tests)
+endif()
+
 add_executable(wpad_tests
   wpad_test.cpp
   wpad_header_test.c
@@ -191,6 +197,27 @@ if (AURORA_ENABLE_GX)
   aurora_copy_runtime_dlls(gx_texture_cache_tests)
   gtest_discover_tests(gx_texture_cache_tests)
 
+  add_executable(gx_frame_interpolation_tests
+    gx_frame_interpolation_test.cpp
+    ../lib/gx/frame_interpolation.cpp
+  )
+  target_include_directories(gx_frame_interpolation_tests PRIVATE
+    ../include
+    ../lib
+  )
+  target_compile_definitions(gx_frame_interpolation_tests PRIVATE AURORA TARGET_PC=1)
+  target_link_libraries(gx_frame_interpolation_tests PRIVATE
+    gtest
+    gtest_main
+    fmt::fmt
+    xxHash::xxhash
+    absl::flat_hash_map
+    dawn::dawncpp_headers
+    Tracy::TracyClient
+    ${AURORA_SDL3_TARGET}
+  )
+  gtest_discover_tests(gx_frame_interpolation_tests)
+
   add_executable(gfx_texture_convert_tests
     gfx_texture_convert_test.cpp
     ../lib/gfx/texture_convert.cpp
@@ -261,6 +288,8 @@ if (AURORA_ENABLE_GX)
   add_executable(gfx_recording_tests
     gfx_recording_test.cpp
     render_target_layout_test.cpp
+    shader_info_test.cpp
+    gpu_cache_test.cpp
   )
   target_include_directories(gfx_recording_tests PRIVATE
     ../include
@@ -268,11 +297,15 @@ if (AURORA_ENABLE_GX)
   )
   target_compile_definitions(gfx_recording_tests PRIVATE AURORA TARGET_PC=1)
   target_link_libraries(gfx_recording_tests PRIVATE
+    sqlite3
     ${aurora_test_renderer_libs}
     absl::flat_hash_map
     gtest
     gtest_main
   )
+  if (AURORA_CACHE_USE_ZSTD)
+    target_compile_definitions(gfx_recording_tests PRIVATE AURORA_CACHE_USE_ZSTD)
+  endif ()
   aurora_copy_runtime_dlls(gfx_recording_tests)
   gtest_discover_tests(gfx_recording_tests)
 
@@ -292,6 +325,23 @@ if (AURORA_ENABLE_GX)
   )
   aurora_copy_runtime_dlls(gfx_readback_tests)
   gtest_discover_tests(gfx_readback_tests)
+
+  add_executable(vulkan_surface_tests
+    vulkan_surface_test.cpp
+  )
+  target_include_directories(vulkan_surface_tests PRIVATE
+    ../include
+    ../lib
+  )
+  target_compile_definitions(vulkan_surface_tests PRIVATE AURORA TARGET_PC=1)
+  target_link_libraries(vulkan_surface_tests PRIVATE
+    ${aurora_test_renderer_libs}
+    absl::flat_hash_map
+    gtest
+    gtest_main
+  )
+  aurora_copy_runtime_dlls(vulkan_surface_tests)
+  gtest_discover_tests(vulkan_surface_tests PROPERTIES TIMEOUT 60)
 endif () # AURORA_ENABLE_GX
 
 # DVD API tests

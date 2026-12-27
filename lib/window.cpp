@@ -62,12 +62,12 @@ float g_frameBufferScale = 0.f;
 std::atomic_bool g_frameBufferAspectFit = true;
 std::atomic_bool g_forceAspect169{false};
 std::atomic_bool g_presentSurfaceFill = false;
-int g_presentAspectWidth = 0;
-int g_presentAspectHeight = 0;
+std::atomic<float> g_presentAspect{0.f};
 AuroraWindowSize g_windowSize;
 std::vector<AuroraEvent> g_events;
 std::deque<std::string> g_eventStrings;
 std::atomic_bool g_backgrounded = false;
+std::atomic_bool g_windowShown = false;
 std::atomic_bool g_nativeResizePending = false;
 // Render-target changes requested by window events, applied by the GX producer at frame begin.
 std::mutex g_pendingSurfaceMutex;
@@ -621,6 +621,7 @@ bool create_window(AuroraBackend backend) {
       SDL_PROP_WINDOW_CREATE_FLAGS_NUMBER, SDL_GetError());
   TRY(SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_EXTERNAL_GRAPHICS_CONTEXT_BOOLEAN, backend != BACKEND_NULL),
       "Failed to set {}: {}", SDL_PROP_WINDOW_CREATE_EXTERNAL_GRAPHICS_CONTEXT_BOOLEAN, SDL_GetError());
+  g_windowShown.store(false, std::memory_order_release);
   g_window = SDL_CreateWindowWithProperties(props);
   if (g_window == nullptr) {
     Log.error("Failed to create window: {}", SDL_GetError());
@@ -667,11 +668,13 @@ void destroy_window() {
     SDL_DestroyWindow(g_window);
     g_window = nullptr;
   }
+  g_windowShown.store(false, std::memory_order_release);
 }
 
 void show_window() {
   if (g_window != nullptr) {
     TRY_WARN(SDL_ShowWindow(g_window), "Failed to show window: {}", SDL_GetError());
+    g_windowShown.store(true, std::memory_order_release);
   }
 }
 
@@ -793,6 +796,8 @@ bool is_paused() noexcept {
   }
   return g_config.pauseOnFocusLost && ((flags & SDL_WINDOW_INPUT_FOCUS) == 0u || (flags & SDL_WINDOW_MINIMIZED) != 0u);
 }
+
+bool is_headless() noexcept { return g_config.startHidden && !g_windowShown.load(std::memory_order_acquire); }
 
 bool is_presentable() noexcept {
   return g_window != nullptr && !g_backgrounded.load(std::memory_order_acquire) &&
@@ -976,16 +981,11 @@ void lock_present_aspect_ratio(int width, int height) {
     unlock_present_aspect_ratio();
     return;
   }
-  if (g_presentAspectWidth == width && g_presentAspectHeight == height) {
-    return;
-  }
-  g_presentAspectWidth = width;
-  g_presentAspectHeight = height;
+  g_presentAspect.store(static_cast<float>(width) / static_cast<float>(height), std::memory_order_release);
 }
 
 void unlock_present_aspect_ratio() {
-  g_presentAspectWidth = 0;
-  g_presentAspectHeight = 0;
+  g_presentAspect.store(0.f, std::memory_order_release);
 }
 
 bool get_present_aspect_ratio(float& aspect) noexcept {
@@ -1009,12 +1009,12 @@ bool get_present_aspect_ratio(float& aspect) noexcept {
       return true;
     }
   }
-  if (g_presentAspectWidth <= 0 || g_presentAspectHeight <= 0) {
+  const float lockedAspect = g_presentAspect.load(std::memory_order_acquire);
+  if (lockedAspect <= 0.f) {
     aspect = 0.f;
     return false;
   }
-  aspect = (static_cast<float>(g_presentAspectWidth) / static_cast<float>(g_presentAspectHeight)) *
-           vi::present_aspect_correction();
+  aspect = lockedAspect * vi::present_aspect_correction();
   return aspect > 0.f;
 }
 
