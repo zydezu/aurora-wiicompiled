@@ -11,6 +11,7 @@ void initialize();
 void shutdown();
 
 void request_snapshot() noexcept;
+bool claim_snapshot() noexcept;
 bool read_latest(uint16_t x, uint16_t y, uint32_t& z) noexcept;
 
 void encode_frame_snapshot(const wgpu::CommandEncoder& cmd, const wgpu::TextureView& depthView,
@@ -21,8 +22,8 @@ bool encode_snapshot(const wgpu::CommandEncoder& cmd, const wgpu::TextureView& d
 void after_submit() noexcept;
 
 namespace testing {
-void reset() noexcept;
 bool snapshot_requested() noexcept;
+void reset() noexcept;
 void set_latest(uint32_t width, uint32_t height, const std::vector<uint32_t>& data);
 } // namespace testing
 

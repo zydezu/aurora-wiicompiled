@@ -4,6 +4,7 @@
 #include "video.hpp"
 
 #ifdef AURORA_ENABLE_GX
+#include "dawn/BackendBinding.hpp"
 #include "gfx/resources.hpp"
 #include "gfx/presentation.hpp"
 #include <dolphin/gx.h>
@@ -63,7 +64,8 @@ struct MetalFXSlot {
   std::unique_ptr<webgpu::metalfx::SpatialScaler> scaler;
   wgpu::BindGroup bindGroup;
 };
-std::array<MetalFXSlot, gx::MaxInterpolatedFrames + 1> g_metalfxSlots;
+// As many as the graphics card may have in hand at once.
+std::array<MetalFXSlot, 6> g_metalfxSlots;
 size_t g_metalfxNextSlot = 0;
 webgpu::metalfx::SpatialScaler* g_metalfxPendingOutput = nullptr;
 bool g_metalfxFailed = false;
@@ -551,10 +553,37 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
                      const gfx::InterpolationReplay& replay) {
     const auto presentMode = webgpu::g_graphicsConfig.surfaceConfiguration.presentMode;
     const bool blockingPresent = presentMode == wgpu::PresentMode::Fifo || presentMode == wgpu::PresentMode::FifoRelaxed;
+    // A window has few images. With Metal and Vulkan it may take until the display shows another one before the next is
+    // free, without V-Sync as well. Direct3D 12 only waits for the graphics card then.
+    const bool imageMayBeAwaited = webgpu::g_backendType != wgpu::BackendType::D3D12;
+    // A Mac's window gives an image back while it is still on the screen, and the graphics card has to wait for that.
+    // It is often busy with nothing else.
+    const bool cardWaitsForWindow = webgpu::g_backendType == wgpu::BackendType::Metal;
     // A headless window never reaches the screen: render and submit as usual, but skip the acquire, blit and present.
     const bool headless = window::is_headless();
-    // The last present's Present call time, for the vblank pacer.
+    // When the last present called Present, 0 if it did not.
     uint64_t lastPresentCallNanos = 0;
+    // Only once: later it would take what the next frame has encoded for submitted as well.
+    bool afterSubmitDone = false;
+    const auto after_submit = [&] {
+      if (std::exchange(afterSubmitDone, true)) {
+        return;
+      }
+      for (auto& callback : afterSubmitCallbacks) {
+        if (callback) {
+          callback();
+        }
+      }
+      gfx::depth_peek::after_submit();
+    };
+    // Set for the last picture of a frame: how long after it the next one comes. Meanwhile that frame can be encoded.
+    uint64_t pictureInterval = 0;
+    // Frame interpolation: the planned picture being presented, when the last one was handed over and how long this
+    // thread waited before, and since when the frame's first one is being prepared (0 once it is).
+    const gfx::BlendedPicture* planned = nullptr;
+    static uint64_t s_lastPictureNanos = 0;
+    static uint64_t s_restNanos = 0;
+    uint64_t preparedSince = 0;
     // `presentAt` is when the image should reach the surface (0: immediately). All GPU work,
     // including the surface acquire and blit, is submitted first and only the Present call waits, so
     // that work's variable cost cannot push the present late. Holding the acquired texture across the
@@ -563,10 +592,31 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
                              bool reportNativeReady, uint64_t contentNanos) {
       lastPresentCallNanos = 0;
       show = show && !headless;
-      if (show && blockingPresent) {
+      gfx::presentation::PictureSubmission submission;
+      const bool sceneFirst = show && (blockingPresent || (planned != nullptr && imageMayBeAwaited));
+      uint32_t sceneNumber = 0;
+      if (planned != nullptr) {
+        // To hand a picture over takes a moment as well, so that less than this is no rest.
+        constexpr uint64_t LeastRest = 500'000;
+        submission = {.overdueNanos = planned->overdueNanos,
+                      .lostNanos = planned->lostNanos,
+                      .first = preparedSince != 0,
+                      .threadBusy = std::exchange(s_restNanos, 0) < LeastRest,
+                      .cardBusy = !cardWaitsForWindow && gfx::presentation::is_graphics_card_busy()};
+      }
+      if (sceneFirst) {
+        // The graphics card can go ahead with the scene while the window's next image is still on the screen.
         const wgpu::CommandBufferDescriptor sceneDescriptor{.label = "Scene command buffer"};
         const auto sceneCommands = encoder.Finish(&sceneDescriptor);
         g_queue.Submit(1, &sceneCommands);
+        if (planned != nullptr) {
+          submission.submitNanos = gfx::presentation::now_nanos();
+          sceneNumber = gfx::presentation::note_scene_submitted();
+          g_queue.OnSubmittedWorkDone(wgpu::CallbackMode::AllowSpontaneous,
+                                      [sceneNumber](wgpu::QueueWorkDoneStatus, wgpu::StringView) {
+                                        gfx::presentation::note_scene_done(sceneNumber);
+                                      });
+        }
 
         const wgpu::CommandEncoderDescriptor presentDescriptor{.label = "Present encoder"};
         encoder = g_device.CreateCommandEncoder(&presentDescriptor);
@@ -574,6 +624,7 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
 
       wgpu::Texture currentTexture;
       wgpu::TextureView currentView;
+      uint32_t windowImage = 0;
       auto surfaceStatus = wgpu::SurfaceGetCurrentTextureStatus::Error;
       uint64_t surfaceWaitNanos = 0;
       uint64_t acquireNanos = 0;
@@ -596,12 +647,18 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
               surfaceStatus == wgpu::SurfaceGetCurrentTextureStatus::SuccessSuboptimal) {
             currentTexture = std::move(surfaceTexture.texture);
             currentView = currentTexture.CreateView();
+            windowImage = webgpu::last_window_image();
           }
           if (surfaceStatus == wgpu::SurfaceGetCurrentTextureStatus::SuccessSuboptimal) {
             Log.info("Surface texture is SuccessSuboptimal, reconfiguring swapchain");
             window::push_custom_event(window::CustomEvent::RefreshSurface);
           }
         }
+      }
+
+      if (planned != nullptr && sceneFirst) {
+        constexpr uint64_t LongWait = 500'000;
+        submission.awaitedImage = acquireNanos > LongWait && gfx::presentation::is_scene_done(sceneNumber);
       }
 
       const bool canPresent = currentTexture && currentView;
@@ -697,6 +754,21 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
         ZoneScopedN("Queue Submit");
         g_queue.Submit(1, &buffer);
       }
+      uint32_t pictureNumber = 0;
+      if (planned != nullptr) {
+        (sceneFirst ? submission.restNanos : submission.submitNanos) = gfx::presentation::now_nanos();
+        if (submission.first) {
+          // Without the wait for the window's image, if that came before.
+          const uint64_t taken = submission.submitNanos - preparedSince;
+          gfx::presentation::report_preparation(taken - std::min(taken, sceneFirst ? 0 : acquireNanos));
+          preparedSince = 0;
+        }
+        pictureNumber = gfx::presentation::note_picture_submitted(submission);
+        g_queue.OnSubmittedWorkDone(wgpu::CallbackMode::AllowSpontaneous,
+                                    [pictureNumber](wgpu::QueueWorkDoneStatus, wgpu::StringView) {
+                                      gfx::presentation::note_picture_done(pictureNumber);
+                                    });
+      }
 
       if (g_metalfxPendingOutput) {
         if (!g_metalfxPendingOutput->end_output()) metalfx_failed(g_metalfxPendingOutput->error());
@@ -711,7 +783,30 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
         if (reportNativeReady) {
           gfx::presentation::report_native_ready(schedule, readyNanos);
         }
-        gfx::presentation::wait_until(presentAt);
+        if (pictureInterval != 0 && presentAt != 0) {
+          // The first picture of the next frame needs that frame encoded, in no more time than there is between any
+          // two. This thread has nothing else to do until it hands over this picture, so it starts on that now. What it
+          // has begun it has to finish, though, and it must be back in time.
+          constexpr uint64_t LeastReserve = 1'000'000;
+          const uint64_t reserve = std::max(pictureInterval / 3, LeastReserve);
+          after_submit();
+          const uint64_t deadline = presentAt - reserve;
+          // Asks for the graphics card's progress now and then, to know how long it takes for a picture.
+          constexpr uint64_t Look = 250'000;
+          while (gfx::presentation::now_nanos() + Look < deadline &&
+                 !gfx::presentation::is_picture_done(pictureNumber)) {
+            const uint64_t until = gfx::presentation::now_nanos() + Look;
+            gfx::render_worker::run_ahead(std::chrono::steady_clock::time_point{std::chrono::nanoseconds{until}});
+            gfx::presentation::wait_until(until);
+          }
+          gfx::render_worker::run_ahead(std::chrono::steady_clock::time_point{std::chrono::nanoseconds{deadline}});
+        }
+        const uint64_t restSince = gfx::presentation::now_nanos();
+        if (planned != nullptr) {
+          gfx::presentation::wait_for_picture(pictureNumber, presentAt);
+        } else {
+          gfx::presentation::wait_until(presentAt);
+        }
         const uint64_t wakeNanos = gfx::presentation::now_nanos();
         wgpu::ConvertibleStatus status = wgpu::Status::Error;
         uint64_t presentCallNanos = 0;
@@ -720,6 +815,9 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
 
           // Another thread may have released the surface since it was checked above.
           if (window::is_presentable() && g_surface) {
+            if (planned != nullptr && windowImage != 0) {
+              gfx::presentation::note_image(windowImage, planned->showNanos);
+            }
             presentCallNanos = gfx::presentation::now_nanos();
             status = g_surface.Present();
             surfaceWaitNanos += gfx::presentation::now_nanos() - presentCallNanos;
@@ -728,11 +826,16 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
         if (blockingPresent) {
           gfx::presentation::report_display_present_wait(surfaceWaitNanos);
         }
+        if (planned != nullptr) {
+          gfx::presentation::report_picture_wait(surfaceWaitNanos, planned->latestNanos);
+          s_restNanos = wakeNanos - restSince + surfaceWaitNanos;
+        }
 
         if (status) {
           gfx::after_present();
-          gfx::presentation::record_present(false, !finalPresent, surfaceWaitNanos, presentAt, readyNanos, wakeNanos,
-                                            presentCallNanos, acquireNanos, acquireStartNanos, contentNanos);
+          gfx::presentation::record_present(false, !finalPresent, surfaceWaitNanos, presentAt,
+                                            planned != nullptr ? planned->latestNanos : presentAt, readyNanos,
+                                            wakeNanos, presentCallNanos, acquireNanos, acquireStartNanos, contentNanos);
           lastPresentCallNanos = presentCallNanos;
         } else {
           Log.warn("Surface present failed");
@@ -768,109 +871,73 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
       }
     };
 
-    // Interpolated slots replay the frame with blended transforms and present between frames:
-    // slot k of N+1 goes out at base + k * interval / (N + 1), the native frame last.
-    // A display no faster than the native frame rate cannot show them, so present native frames right away.
-    const uint32_t slots =
-        gfx::presentation::display_shows_interpolation(schedule.intervalNanos) ? replay.slots : 0;
-    const uint32_t groupSize = slots + 1;
-    const auto deadline = [&](uint32_t slot) -> uint64_t {
-      return slots != 0 && schedule.baseNanos != 0 && schedule.intervalNanos != 0
-                 ? schedule.baseNanos + schedule.intervalNanos * slot / groupSize
-                 : 0;
-    };
-    const auto admit = [&](uint64_t presentAt) {
-      return !blockingPresent ||
-             gfx::presentation::admit_display_present(std::max(presentAt, gfx::presentation::now_nanos()));
-    };
-    // Vblank pacing (opt-in, FIFO with interpolation): each vblank gets the last slot due before its latch,
-    // presented just after the previous latch so a stall of most of a period still makes it. An image that
-    // misses its latch takes the next vblank, and that vblank's own slot is dropped.
-    const auto grid = gfx::presentation::vblank_paced_presents() && blockingPresent && slots != 0 &&
-                              schedule.baseNanos != 0 && schedule.intervalNanos != 0
-                          ? gfx::presentation::tracked_vblank_grid()
-                          : std::nullopt;
-    // When to present `slot` (the native frame is slot `slots`), 0 for at once; or why it is dropped.
-    enum class VBlankDrop { None, Surplus, Late };
-    const auto vblank_present = [&](uint32_t slot, uint64_t& at) -> VBlankDrop {
-      const uint64_t period = grid->periodNanos;
-      const uint64_t lead = gfx::presentation::vblank_latch_lead(period);
-      const uint64_t vblank = grid->first_after(deadline(slot) + lead);
-      // A late image already holds this vblank, or the next slot is due by the same latch. The native
-      // frame never yields to the next frame's first slot, which may not arrive in time.
-      const uint64_t shown = gfx::presentation::last_shown_vblank();
-      if ((shown != 0 && vblank < shown + period / 2) ||
-          (slot != slots && grid->first_after(deadline(slot + 1) + lead) == vblank)) {
-        return VBlankDrop::Surplus;
-      }
-      const uint64_t latch = vblank - lead;
-      const uint64_t now = gfx::presentation::now_nanos();
-      if (now + period / 8 > latch) {
-        return VBlankDrop::Late;
-      }
-      at = latch - period + period / 10;
-      at = at > now ? at : 0;
-      return VBlankDrop::None;
-    };
-    bool groupPresented = false;
-    const auto note_present = [&] {
-      gfx::presentation::note_vblank_present(*grid, lastPresentCallNanos);
-      groupPresented = groupPresented || lastPresentCallNanos != 0;
-    };
-    for (uint32_t slot = 0; slot < slots; ++slot) {
-      uint64_t presentAt = deadline(slot);
-      if (grid) {
-        if (const auto drop = vblank_present(slot, presentAt); drop != VBlankDrop::None) {
-          gfx::presentation::record_skipped_slot(drop == VBlankDrop::Surplus);
-          continue;
-        }
-      } else {
-        // A slot that would only show after the next one is due adds latency without motion.
-        if (const uint64_t next = deadline(slot + 1); next != 0 && gfx::presentation::now_nanos() >= next) {
-          gfx::presentation::record_skipped_slot(false);
-          continue;
-        }
-        if (!admit(deadline(slot))) {
+    // Frame interpolation: the frame is shown several times, or once, or not at all, as gfx/picture_clock.hpp planned
+    // it.
+    if (replay.planned) {
+      preparedSince = std::max(replay.completeNanos, s_lastPictureNanos);
+      // Whether a picture can still be shown when it should. If nothing was for a while, the frame's own is better than
+      // nothing: that one is drawn in any case. Another would only cost the time that is missing.
+      const auto in_time = [&](const gfx::BlendedPicture& picture, uint64_t spacing) {
+        const uint64_t now = gfx::presentation::now_nanos();
+        return now <= picture.latestNanos + spacing / 4 ||
+               (&picture == &replay.pictures.back() && now > s_lastPictureNanos + 2 * spacing);
+      };
+      const auto show = [&](wgpu::CommandEncoder& pictureEncoder, const gfx::BlendedPicture& picture, bool last,
+                            bool shown) {
+        planned = shown ? &picture : nullptr;
+        present(pictureEncoder, last, shown, picture.presentNanos, false, picture.showNanos);
+        planned = nullptr;
+        s_lastPictureNanos = lastPresentCallNanos != 0 ? lastPresentCallNanos : s_lastPictureNanos;
+      };
+      const auto& pictures = replay.pictures;
+      const auto spacing_after = [&](size_t index) {
+        return index + 1 < pictures.size() ? pictures[index + 1].showNanos - pictures[index].showNanos
+               : index != 0                ? pictures[index].showNanos - pictures[index - 1].showNanos
+                                           : schedule.intervalNanos;
+      };
+      for (size_t i = 0; i + 1 < pictures.size(); ++i) {
+        if (gfx::presentation::take_display_full()) {
+          // Each would wait for the one before it to be shown, and be late itself. Without this one there is room. Now
+          // and then that is because the display is not quite as fast as it says. If it is often, there is too much
+          // work.
           gfx::presentation::record_skipped_slot(true);
+          gfx::presentation::report_skipped_picture();
           continue;
         }
+        if (!in_time(pictures[i], spacing_after(i))) {
+          gfx::presentation::record_skipped_slot(false);
+          gfx::presentation::report_skipped_picture();
+          continue;
+        }
+        const wgpu::CommandEncoderDescriptor pictureDescriptor{.label = "Blended picture encoder"};
+        auto pictureEncoder = g_device.CreateCommandEncoder(&pictureDescriptor);
+        replay.encode(pictureEncoder, static_cast<uint32_t>(i));
+        show(pictureEncoder, pictures[i], false, true);
       }
-      const wgpu::CommandEncoderDescriptor slotDescriptor{.label = "Interpolated frame encoder"};
-      auto slotEncoder = g_device.CreateCommandEncoder(&slotDescriptor);
-      replay.encode(slotEncoder, slot);
-      present(slotEncoder, false, true, presentAt, false, deadline(slot));
-      if (grid) {
-        note_present();
-      }
-    }
-    // Without interpolation the native frame holds a steady phase on the retrace grid. A frame that
-    // lost its slots while interpolation is on keeps presenting as soon as it is ready.
-    const bool steadyNative = slots == 0 && gx::frame_interpolation_fps() == 0 && schedule.intervalNanos != 0;
-    if (grid) {
-      uint64_t presentAt = 0;
-      // A frame with nothing on screen yet shows its native image at once, so lateness never blanks it.
-      bool show = vblank_present(slots, presentAt) == VBlankDrop::None;
-      if (!show && !groupPresented) {
-        show = true;
-        presentAt = 0;
-      }
-      present(encoder, true, show, presentAt, false, deadline(slots));
-      if (show) {
-        note_present();
+      if (pictures.empty()) {
+        // The display shows nothing between this frame and the next one. What the frame leaves behind is needed.
+        present(encoder, true, false, 0, false, 0);
+      } else {
+        const size_t last = pictures.size() - 1;
+        const bool shown = in_time(pictures[last], spacing_after(last));
+        if (!shown) {
+          gfx::presentation::record_skipped_slot(false);
+          gfx::presentation::report_skipped_picture();
+        }
+        pictureInterval = spacing_after(last);
+        show(encoder, pictures[last], true, shown);
       }
     } else {
-      const uint64_t nativeDeadline =
-          slots != 0 ? deadline(slots) : (steadyNative ? gfx::presentation::native_present_deadline(schedule) : 0);
-      present(encoder, true, admit(nativeDeadline), nativeDeadline, steadyNative, nativeDeadline);
+      gfx::presentation::report_plain_frame();
+      // The native frame holds a steady phase on the retrace grid.
+      const bool steady = schedule.intervalNanos != 0;
+      const uint64_t deadline = steady ? gfx::presentation::native_present_deadline(schedule) : 0;
+      const bool admitted = !blockingPresent || gfx::presentation::admit_display_present(
+                                                    std::max(deadline, gfx::presentation::now_nanos()));
+      present(encoder, true, admitted, deadline, steady, deadline);
     }
 
-    for (auto& callback : afterSubmitCallbacks) {
-      if (callback) {
-        callback();
-      }
-    }
-
-    gfx::depth_peek::after_submit();
+    after_submit();
 
     TracyPlotConfig("aurora: lastVertSize", tracy::PlotFormatType::Memory, false, true, 0);
     TracyPlotConfig("aurora: lastUniformSize", tracy::PlotFormatType::Memory, false, true, 0);

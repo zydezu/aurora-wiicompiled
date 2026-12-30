@@ -426,7 +426,67 @@ ShaderInfo build_shader_info(const ShaderConfig& config) noexcept {
   return info;
 }
 
-static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info) noexcept {
+// Says which of the block's texture matrices the draw uses, and for what.
+static void describe_texture_matrices(const ShaderInfo& info, const ShaderConfig& config, size_t textureMatrices,
+                                      size_t postMatrices, BlendedFields& fields) noexcept {
+  // The wrap modes are numbered like the tiles after which a picture repeats: 0 clamped, 1 repeated, 2 mirrored.
+  static_assert(GX_CLAMP == 0 && GX_REPEAT == 1 && GX_MIRROR == 2);
+  std::array<std::array<uint8_t, 2>, MaxTexCoord> periods{};
+  std::array<bool, MaxTexCoord> used{};
+  const auto shows = [&periods, &used](GXTexCoordID coordinate, GXTexMapID map) {
+    if (coordinate >= MaxTexCoord || map >= MaxTextures) {
+      return;
+    }
+    const auto& texture = g_gxState.loadedTextures[map];
+    auto& period = periods[coordinate];
+    const std::array<uint8_t, 2> wrap{static_cast<uint8_t>(texture.wrap_s()), static_cast<uint8_t>(texture.wrap_t())};
+    period = used[coordinate] ? BlendedFields::common_period(period, wrap) : wrap;
+    used[coordinate] = true;
+  };
+  for (u32 i = 0; i < config.tevStageCount; ++i) {
+    shows(config.tevStages[i].texCoordId, config.tevStages[i].texMapId);
+  }
+  for (u32 i = 0; i < config.numIndStages; ++i) {
+    shows(config.indStages[i].texCoordId, config.indStages[i].texMapId);
+  }
+
+  constexpr auto Size = sizeof(Mat3x4<float>);
+  bool chosenByVertices = false;
+  for (size_t i = 0; i < info.sampledTexCoords.size(); ++i) {
+    const auto& tcg = config.tcgs[i];
+    if (!info.sampledTexCoords.test(i) || (tcg.type != GX_TG_MTX2x4 && tcg.type != GX_TG_MTX3x4)) {
+      continue;
+    }
+    const bool coordinates = tcg.src >= GX_TG_TEX0 && tcg.src <= GX_TG_TEXCOORD6;
+    const bool moved = tcg.postMtx != GX_PTIDENTITY;
+    // a whole tile before division by q need not be a whole tile afterwards.
+    if (tcg.type == GX_TG_MTX3x4) periods[i] = {};
+    if (info.indexAttr.test(GX_VA_TEX0MTXIDX + i)) {
+      chosenByVertices = true;
+    } else if (tcg.mtx != GX_IDENTITY && tcg.mtx / 3 >= MaxPnMtx) {
+      // Whole tiles only disappear at the end of the way to the picture.
+      fields.add_texture_matrix({
+          .offset = static_cast<uint16_t>(textureMatrices + (tcg.mtx / 3 - MaxPnMtx) * Size),
+          .period = moved ? std::array<uint8_t, 2>{} : periods[i],
+          .coordinates = coordinates,
+      });
+    }
+    if (moved) {
+      fields.add_texture_matrix({
+          .offset = static_cast<uint16_t>(postMatrices + (tcg.postMtx - GX_PTTEXMTX0) / 3 * Size),
+          .period = periods[i],
+          .coordinates = coordinates,
+      });
+    }
+  }
+  // Which ones the vertices choose is not looked up. These are the reflections of skinned meshes.
+  for (size_t i = 0; chosenByVertices && i < MaxTexMtx; ++i) {
+    fields.add_texture_matrix({.offset = static_cast<uint16_t>(textureMatrices + i * Size)});
+  }
+}
+
+static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info, const ShaderConfig* config = nullptr,
+                         BlendedFields* fields = nullptr) noexcept {
   buf.append<f32>(g_gxState.renderViewport.width);
   buf.append<f32>(g_gxState.renderViewport.height);
   buf.append<f32>(g_gxState.logicalViewport.width);
@@ -456,6 +516,8 @@ static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info) noexcept {
     buf.append(g_gxState.pnMtx[i].pos);
   }
 
+  const size_t textureMatrices = buf.size();
+  size_t postMatrices = 0;
   for (int i = 0; i < MaxTexMtx; i++) {
     buf.append(g_gxState.texMtxs[i]);
   }
@@ -464,12 +526,22 @@ static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info) noexcept {
     buf.append(g_gxState.pnMtx[i].nrm);
   }
 
+  const auto add_floats = [&](size_t offset) {
+    if (fields != nullptr) {
+      fields->add_floats(offset, (buf.size() - offset) / sizeof(float));
+    }
+  };
+  const size_t registers = buf.size();
   for (int i = 0; i < info.loadsTevReg.size(); ++i) {
     if (info.loadsTevReg.test(i)) {
       buf.append(g_gxState.colorRegs[i]);
     }
   }
+  add_floats(registers);
   if (info.lightingEnabled) {
+    if (fields != nullptr) {
+      fields->lights = static_cast<uint16_t>(buf.size());
+    }
     // Lights
     static_assert(sizeof(g_gxState.lights) == 80 * GX::MaxLights);
     for (const auto& light : g_gxState.lights) {
@@ -480,6 +552,7 @@ static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info) noexcept {
       buf.append<u32>(g_gxState.colorChannelState[i].lightMask.to_ulong());
     }
   }
+  const size_t colors = buf.size();
   for (int i = 0; i < info.sampledColorChannels.size(); ++i) {
     if (!info.sampledColorChannels.test(i)) {
       continue;
@@ -506,7 +579,9 @@ static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info) noexcept {
       buf.append(g_gxState.kcolors[i]);
     }
   }
+  add_floats(colors);
   if (info.usesPTTexMtx.any()) {
+    postMatrices = buf.size();
     for (int i = 0; i < info.usesPTTexMtx.size(); ++i) {
       buf.append(g_gxState.ptTexMtxs[i]);
     }
@@ -529,6 +604,10 @@ static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info) noexcept {
     }
     fog.rangeK[2][2] = fog.rangeK[2][1];
     fog.rangeK[2][3] = fog.rangeK[2][1];
+    if (fields != nullptr) {
+      static_assert(offsetof(Fog, a) == sizeof(Vec4<float>) && offsetof(Fog, rangeCenter) == 7 * sizeof(float));
+      fields->add_floats(buf.size(), offsetof(Fog, rangeCenter) / sizeof(float));
+    }
     buf.append(fog);
   }
 	if (info.usesZTexture) {
@@ -553,6 +632,9 @@ static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info) noexcept {
     }
     buf.append(texture_size_bias(get_texture(static_cast<GXTexMapID>(i))));
   }
+  if (fields != nullptr) {
+    describe_texture_matrices(info, *config, textureMatrices, postMatrices, *fields);
+  }
 }
 
 gfx::Range build_uniform(const ShaderInfo& info) noexcept {
@@ -570,11 +652,13 @@ gfx::Range build_uniform(const ShaderInfo& info) noexcept {
   return range;
 }
 
-gfx::Range build_uniform(const ShaderInfo& info, ByteBuffer& scratch) noexcept {
+gfx::Range build_uniform(const ShaderInfo& info, const ShaderConfig& config, ByteBuffer& scratch,
+                         BlendedFields& fields) noexcept {
   ZoneScoped;
   scratch.clear();
   scratch.reserve_extra(info.uniformSize);
-  fill_uniform(scratch, info);
+  fields = {};
+  fill_uniform(scratch, info, &config, &fields);
   return gfx::push_uniform(scratch.data(), scratch.size());
 }
 } // namespace aurora::gx

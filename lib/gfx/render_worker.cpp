@@ -17,8 +17,9 @@ BoundedQueue g_queue{QueueCapacity};
 thread::Thread g_thread;
 std::atomic_bool g_running = false;
 std::atomic_size_t g_pendingItems = 0;
-std::thread::id g_workerThreadId;
+thread_local bool g_isWorkerThread = false;
 std::atomic<ProducerWaitCallback> g_producerWaitCallback = nullptr;
+std::atomic<BetweenWorkCallback> g_betweenWorkCallback = nullptr;
 
 void complete_sync(const std::shared_ptr<SyncState>& sync) {
   if (!sync) {
@@ -32,8 +33,17 @@ void complete_sync(const std::shared_ptr<SyncState>& sync) {
   sync->cv.notify_all();
 }
 
+void run(QueueItem& item) {
+  if (item.work) {
+    ZoneScopedN("QueueItem work");
+    item.work();
+  }
+  complete_sync(item.sync);
+  g_pendingItems.fetch_sub(1, std::memory_order_acq_rel);
+}
+
 void worker_main(std::stop_token token) {
-  g_workerThreadId = std::this_thread::get_id();
+  g_isWorkerThread = true;
 
   while (true) {
     bool closed = false;
@@ -42,21 +52,18 @@ void worker_main(std::stop_token token) {
       if (closed || token.stop_requested()) {
         break;
       }
-      continue;
+    } else {
+      run(*item);
+      if (item->type == ItemType::Shutdown) {
+        break;
+      }
     }
-
-    if (item->work) {
-      ZoneScopedN("QueueItem work");
-      item->work();
-    }
-    complete_sync(item->sync);
-    g_pendingItems.fetch_sub(1, std::memory_order_acq_rel);
-    if (item->type == ItemType::Shutdown) {
-      break;
+    if (const auto callback = g_betweenWorkCallback.load(std::memory_order_acquire)) {
+      callback();
     }
   }
 
-  g_workerThreadId = {};
+  g_isWorkerThread = false;
 }
 
 void enqueue(QueueItem item) {
@@ -105,6 +112,27 @@ std::optional<QueueItem> BoundedQueue::pop_for(std::chrono::milliseconds timeout
   thread::wait_for(m_notEmpty, lock, timeout, [&] { return m_closed || m_size != 0; });
   closed = m_closed && m_size == 0;
   if (m_size == 0) {
+    return std::nullopt;
+  }
+  auto item = std::move(m_items[m_head]);
+  m_head = (m_head + 1) % m_items.size();
+  --m_size;
+  lock.unlock();
+  m_notFull.notify_one();
+  return item;
+}
+
+std::optional<QueueItem> BoundedQueue::pop_ahead(std::chrono::steady_clock::time_point deadline) {
+  // A timed wait can end this much too late.
+  constexpr auto Oversleep = std::chrono::milliseconds{1};
+  std::unique_lock lock{m_mutex};
+  thread::wait_for(m_notEmpty, lock, deadline - Oversleep - std::chrono::steady_clock::now(),
+                   [&] { return m_closed || m_size != 0; });
+  if (m_size == 0 || std::chrono::steady_clock::now() >= deadline) {
+    return std::nullopt;
+  }
+  const auto type = m_items[m_head].type;
+  if (type != ItemType::BeginFrame && type != ItemType::EncodePass) {
     return std::nullopt;
   }
   auto item = std::move(m_items[m_head]);
@@ -243,6 +271,16 @@ void enqueue_encode_pass(uint64_t frameId, uint32_t passIndex, WorkCallback work
   });
 }
 
+void run_ahead(std::chrono::steady_clock::time_point deadline) {
+  while (is_worker_thread() && std::chrono::steady_clock::now() < deadline) {
+    auto item = g_queue.pop_ahead(deadline);
+    if (!item) {
+      return;
+    }
+    run(*item);
+  }
+}
+
 void enqueue_end_frame(uint64_t frameId, WorkCallback work) {
   enqueue({
       .type = ItemType::EndFrame,
@@ -288,7 +326,11 @@ bool synchronize_for(std::chrono::microseconds timeout) {
   return thread::wait_for(sync->cv, lock, timeout, [&] { return sync->complete; });
 }
 
-bool is_worker_thread() noexcept { return g_workerThreadId == std::this_thread::get_id(); }
+bool is_worker_thread() noexcept { return g_isWorkerThread; }
+
+void set_between_work_callback(BetweenWorkCallback callback) noexcept {
+  g_betweenWorkCallback.store(callback, std::memory_order_release);
+}
 
 bool is_idle() noexcept { return g_pendingItems.load(std::memory_order_acquire) == 0; }
 

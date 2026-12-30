@@ -49,6 +49,11 @@ std::shared_ptr<wgpu::ChainedStruct> SetupWindowAndGetSurfaceDescriptor(SDL_Wind
 
 } // namespace utils
 
+#if !defined(SDL_PLATFORM_MACOS) && !defined(SDL_PLATFORM_IOS) && !defined(SDL_PLATFORM_TVOS)
+uint32_t last_window_image() noexcept { return 0; }
+void set_window_image_callback(WindowImageCallback) noexcept {}
+#endif
+
 wgpu::Surface create_window_surface(const wgpu::Instance& instance, SDL_Window* window, const char* label) {
   if (!instance || window == nullptr) {
     return nullptr;

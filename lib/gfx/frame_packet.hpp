@@ -257,6 +257,16 @@ struct FramePacket {
   uint64_t frameId = 0;
   uint32_t frameIndex = 0;
   AuroraStats stats{};
+
+  // Frame interpolation: when the guest completed the frame, what is shown of it, and for each picture but the last and
+  // each recorded draw where its block is (see gx::finalize_frame_interpolation).
+  uint64_t completeNanos = 0;
+  bool planned = false;
+  bool needsNativePose = false;
+  std::vector<BlendedPicture> pictures;
+  std::vector<uint32_t> blendedBlocks;
+  std::vector<uint32_t> blendedVertices;
+  std::vector<WGPUBindGroup> blendedTextures;
 };
 
 } // namespace aurora::gfx::detail

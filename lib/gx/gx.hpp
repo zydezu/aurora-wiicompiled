@@ -305,6 +305,13 @@ inline bool operator==(const AttrArray& lhs, const AttrArray& rhs) {
 }
 inline bool operator!=(const AttrArray& lhs, const AttrArray& rhs) { return !(lhs == rhs); }
 
+// Names matrix number `index` of an object. Told from an address in memory by the first bit.
+constexpr uint64_t ObjectMatrix = 1ull << 63;
+constexpr uint64_t object_matrix(uint64_t object, uint32_t index) noexcept {
+  if (object >= (ObjectMatrix >> 16) || index > 0xffff) return 0;
+  return ObjectMatrix | object << 16 | index;
+}
+
 struct GXState {
   struct CopyTextureKey {
     const void* dest = nullptr;
@@ -336,8 +343,21 @@ struct GXState {
     operator bool() const noexcept { return handle.operator bool(); }
   };
 
+  // Where a position matrix was loaded from, to find what is drawn with it in the previous frame.
+  struct MatrixSource {
+    // An address in memory, or an object's (object_matrix). 0 if nobody said.
+    uint64_t address = 0;
+    // The draws that were recorded with it.
+    u32 draws = 0;
+  };
+
   // Decoded state
   std::array<PnMtx, MaxPnMtx> pnMtx;
+  std::array<MatrixSource, MaxPnMtx> pnMtxSources{};
+  // The object that the array of position matrices belongs to, or 0.
+  uint64_t pnMtxArrayObject = 0;
+  // The object that the next draw's vertices were calculated for, or 0.
+  uint64_t vertexOwner = 0;
   u32 currentPnMtx;
   Mat4x4<float> proj;
   GXProjectionType projType; // for GXGetProjectionv

@@ -128,6 +128,27 @@ TEST_F(GfxRecordingTest, PushSplitsAcrossChunksWithoutPadding) {
   EXPECT_TRUE(std::equal(data.begin() + 3, data.end(), memory[1].begin()));
 }
 
+TEST_F(GfxRecordingTest, MoreCanBeStagedAfterTheRecording) {
+  std::array<std::vector<uint8_t>, 2> memory;
+  frame.verts.chunks = {staging_chunk(memory[0]), staging_chunk(memory[1])};
+  frame.verts.size = detail::StagingChunkSize - 6;
+  detail::StagedRegion region{frame.verts};
+  const auto begin = region.reserve(8, 4, 0);
+  ASSERT_EQ(begin, detail::StagingChunkSize - 4);
+  EXPECT_EQ(frame.verts.size, detail::StagingChunkSize + 4);
+  const std::array<uint8_t, 8> data{1, 2, 3, 4, 5, 6, 7, 8};
+  region.write(*begin, data.data(), data.size());
+  EXPECT_TRUE(std::equal(data.begin(), data.begin() + 4, memory[0].end() - 4));
+  EXPECT_TRUE(std::equal(data.begin() + 4, data.end(), memory[1].begin()));
+
+  // Up to the last byte that has to stay free, and not one more.
+  frame.verts.chunks.assign(VertexBufferSize / detail::StagingChunkSize, staging_chunk(memory[0]));
+  frame.verts.size = VertexBufferSize - 64;
+  EXPECT_FALSE(region.reserve(32, 4, 33));
+  EXPECT_EQ(frame.verts.size, VertexBufferSize - 64);
+  EXPECT_EQ(region.reserve(32, 4, 32), VertexBufferSize - 64);
+}
+
 TEST_F(GfxRecordingTest, MappedUniformsNeverStraddleChunks) {
   std::vector<uint8_t> memory;
   frame.uniforms.chunks.push_back(staging_chunk(memory));
@@ -135,11 +156,6 @@ TEST_F(GfxRecordingTest, MappedUniformsNeverStraddleChunks) {
   const auto [mapped, range] = map_uniform(512);
   EXPECT_EQ(range.offset, detail::StagingChunkSize);
   EXPECT_EQ(mapped.data(), memory.data());
-
-  // The skipped tail counts against the space left.
-  frame.uniforms.size = UniformBufferSize - detail::StagingChunkSize - 256;
-  EXPECT_TRUE(uniform_space_available(512, 1, detail::StagingChunkSize - 512));
-  EXPECT_FALSE(uniform_space_available(512, 1, detail::StagingChunkSize - 256));
   frame.uniforms.size = 0;
 }
 

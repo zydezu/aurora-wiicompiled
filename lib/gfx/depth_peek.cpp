@@ -391,16 +391,6 @@ void encode_frame_snapshot(const wgpu::CommandEncoder& cmd, const wgpu::TextureV
   }
 
   ZoneScoped;
-  const auto now = Clock::now();
-  {
-    std::lock_guard lock{g_mutex};
-    if (!g_snapshotRequested || now < g_nextSnapshotTime) {
-      return;
-    }
-    g_snapshotRequested = false;
-    g_nextSnapshotTime = now + SnapshotInterval;
-  }
-
   const auto dstSize = vi::configured_fb_size();
   if (!depthView || dstSize.x == 0 || dstSize.y == 0 || sourceSize.width == 0 || sourceSize.height == 0) {
     return;
@@ -490,7 +480,22 @@ void after_submit() noexcept {
   }
 }
 
+bool claim_snapshot() noexcept {
+  std::lock_guard lock{g_mutex};
+  if (!g_snapshotRequested) return false;
+  const auto now = Clock::now();
+  if (now < g_nextSnapshotTime) return false;
+  g_snapshotRequested = false;
+  g_nextSnapshotTime = now + SnapshotInterval;
+  return true;
+}
+
 namespace testing {
+bool snapshot_requested() noexcept {
+  std::lock_guard lock{g_mutex};
+  return g_snapshotRequested;
+}
+
 void reset() noexcept {
   std::lock_guard lock{g_mutex};
   g_snapshotRequested = false;
@@ -500,11 +505,6 @@ void reset() noexcept {
   for (auto& slot : g_slots) {
     slot.state = SlotState::Available;
   }
-}
-
-bool snapshot_requested() noexcept {
-  std::lock_guard lock{g_mutex};
-  return g_snapshotRequested;
 }
 
 void set_latest(uint32_t width, uint32_t height, const std::vector<uint32_t>& data) {

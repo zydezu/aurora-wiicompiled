@@ -1,8 +1,10 @@
 #pragma once
 
+#include "staged_bytes.hpp"
 #include "types.hpp"
 
 #include <cstddef>
+#include <optional>
 #include <span>
 #include <utility>
 #include <memory>
@@ -11,6 +13,7 @@
 namespace aurora::gfx::detail {
 
 struct FramePacket;
+struct StagingRegion;
 
 struct RecordedFrame {
   FramePacket* packet;
@@ -21,6 +24,17 @@ void begin_recording(FramePacket& packet, size_t frameSlot);
 RecordedFrame end_recording();
 void shutdown_recording();
 void increment_merged_draw_count() noexcept;
+
+// A region of the frame that was recorded last.
+class StagedRegion final : public StagedBytes {
+public:
+  explicit StagedRegion(StagingRegion& region) noexcept : m_region(region) {}
+  std::optional<uint32_t> reserve(size_t size, size_t alignment, size_t spare) override;
+  void write(size_t offset, const void* data, size_t size) noexcept override;
+
+private:
+  StagingRegion& m_region;
+};
 
 namespace testing {
 struct OffscreenCacheStats {
@@ -93,8 +107,6 @@ Range push_indices(ArrayRef<T> data, size_t alignment) {
 Range push_uniform(const uint8_t* data, size_t length);
 // Reserves contiguous uniform space, writable until the frame ends.
 std::pair<std::span<uint8_t>, Range> map_uniform(size_t length);
-// Whether `count` more aligned uniform blocks of `length` bytes fit while leaving `reserve` bytes free.
-bool uniform_space_available(size_t length, size_t count, size_t reserve) noexcept;
 template <typename T>
 Range push_uniform(const T& data) {
   return push_uniform(reinterpret_cast<const uint8_t*>(&data), sizeof(T));

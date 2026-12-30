@@ -11,8 +11,8 @@ struct DrawData {
   gfx::Range vertRange;
   gfx::Range idxRange;
   gfx::Range uniformRange;
-  // First interpolated copy of the uniform block; slot k follows at k aligned block sizes.
-  uint32_t interpUniformBase = UINT32_MAX;
+  // Its number among the draws recorded for frame interpolation (see g_blendedBlocks), or UINT32_MAX.
+  uint32_t blendedDraw = UINT32_MAX;
   DrawImmediateData immediateData;
   uint32_t vtxCount;
   uint32_t indexCount;

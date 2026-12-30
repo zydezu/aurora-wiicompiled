@@ -174,11 +174,11 @@ void aurora_set_frame_worker_wait_callback(AuroraFrameWorkerWaitCallback callbac
 // Waits until every frame handed to the renderer has been encoded.
 void aurora_wait_for_frame_worker();
 bool aurora_wait_for_frame_worker_for(uint32_t timeoutMicros);
-// Absolute schedule for the next frame, on steady_clock: baseNanos anchors the group and
-// intervalNanos is the period, so slot k of N+1 presents at base + k*interval/(N+1). Zeros clear it.
+// Absolute schedule for the next frame, on steady_clock: the retrace after it, and the time from one
+// to the next. Zeros clear it.
 void aurora_set_present_schedule(uint64_t baseNanos, uint64_t intervalNanos);
-// Reports whether the frame about to be ended met its display boundary. Interpolation sizes its
-// slot group from this, backing off after misses. Only paced presents may report.
+// Reports whether the frame about to be ended met its display boundary, for the interpolation's
+// diagnostics. Only paced presents may report.
 void aurora_report_producer_paced(bool paced);
 
 void aurora_set_log_level(AuroraLogLevel level);
@@ -188,7 +188,7 @@ void aurora_set_display_mode(AuroraDisplayMode mode);
 AuroraDisplayMode aurora_get_display_mode();
 // Refresh rate of the display showing the window in Hz, or 0 when unknown.
 double aurora_get_display_refresh_rate();
-// False when the display is too slow to show interpolated frames, which are then dropped.
+// False on a display with the game's own rate: there is no time for a picture between two frames.
 bool aurora_display_shows_interpolation();
 
 typedef enum {

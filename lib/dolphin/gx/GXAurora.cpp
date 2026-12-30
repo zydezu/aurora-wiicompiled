@@ -8,6 +8,7 @@
 
 #include "../../gfx/readback/readback.hpp"
 #include "../../gx/fifo.hpp"
+#include "../../gx/frame_interpolation.hpp"
 #include "../../gx/readback.hpp"
 
 static void GXWriteString(const char* label) {
@@ -102,6 +103,40 @@ void GXSetProjectionFull(const void* mtx) {
   for (int i = 0; i < 16; ++i) {
     GX_WRITE_F32(values[i]);
   }
+}
+
+static void set_matrix_source(u32 id, u64 source) {
+  CHECK(id >= GX_PNMTX0 && id <= GX_PNMTX9, "invalid pn mtx {}", static_cast<int>(id));
+  if (aurora::gx::frame_interpolation_fps() == 0) {
+    return;
+  }
+  GX_WRITE_AURORA(GX_AURORA_MTX_SOURCE);
+  GX_WRITE_U8(static_cast<u8>(id / 3));
+  GX_WRITE_U64(source);
+}
+
+void GXSetPosMtxSource(u32 id, const void* source) {
+  set_matrix_source(id, static_cast<u64>(reinterpret_cast<uintptr_t>(source)));
+}
+
+void GXSetPosMtxObject(u32 id, u64 object, u32 index) {
+  set_matrix_source(id, aurora::gx::object_matrix(object, index));
+}
+
+void GXSetPosMtxArrayObject(u64 object) {
+  if (aurora::gx::frame_interpolation_fps() == 0) {
+    return;
+  }
+  GX_WRITE_AURORA(GX_AURORA_MTX_ARRAY_OBJECT);
+  GX_WRITE_U64(object);
+}
+
+void GXSetVertexOwner(u64 key) {
+  if (aurora::gx::frame_interpolation_fps() == 0) {
+    return;
+  }
+  GX_WRITE_AURORA(GX_AURORA_VERTEX_OWNER);
+  GX_WRITE_U64(key);
 }
 
 void GX2SetPolygonOffset(f32 mFrontOffset, f32 mFrontScale, f32 mBackOffset, f32 mBackScale, f32 mClamp) {

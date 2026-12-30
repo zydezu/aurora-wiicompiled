@@ -6,7 +6,9 @@
 
 #include "gx_test_common.hpp"
 #include "__gx.h"
+#include "gx/frame_interpolation.hpp"
 #include "gx/regs.hpp"
+#include "gx/texture.hpp"
 
 #define SDL_MAIN_HANDLED
 #include <SDL3/SDL_main.h>
@@ -20,8 +22,13 @@
 
 using aurora::gx::g_gxState;
 
+namespace aurora::gx {
+extern std::vector<bool> g_testKeptCopies;
+} // namespace aurora::gx
+
 namespace aurora::gfx {
 extern uint32_t g_testDrawCount;
+namespace testing { extern bool mergeDraws; }
 extern std::atomic<uint32_t> g_testProcessedDrawCount;
 namespace testing {
 extern std::atomic<uint32_t> beginOffscreenCount;
@@ -192,6 +199,41 @@ TEST_F(GXFifoTest, FrameBufferCommandsPublishAfterTheirCompletePayload) {
   ASSERT_TRUE(wait_for(endOffscreenCount, 1));
   aurora::gx::fifo::drain();
   aurora::gx::fifo::end_frame();
+}
+
+TEST_F(GXFifoTest, SmallPicturesThatAreMadeOnceAreKept) {
+  const auto copy_in_a_frame = [](uintptr_t dest, u16 width, u16 height, GXTexFmt format) {
+    aurora::gx::fifo::begin_frame();
+    GXSetTexCopySrc(0, 0, width, height);
+    GXSetTexCopyDst(width, height, format, GX_FALSE);
+    GXCopyTex(reinterpret_cast<void*>(dest), GX_TRUE);
+    aurora::gx::fifo::drain();
+    aurora::gx::fifo::end_frame();
+    aurora::gx::texture::end_frame();
+  };
+  using aurora::gx::g_testKeptCopies;
+  g_testKeptCopies.clear();
+  aurora::gx::fifo::init();
+  // Icons, one in each frame.
+  copy_in_a_frame(0x1000, 64, 64, GX_TF_RGB5A3);
+  copy_in_a_frame(0x2000, 64, 64, GX_TF_RGB5A3);
+  EXPECT_EQ(g_testKeptCopies, (std::vector<bool>{true, true}));
+  // What is made in every frame is a part of the picture.
+  g_testKeptCopies.clear();
+  for (int frame = 0; frame < 4; ++frame) {
+    copy_in_a_frame(0x3000, 64, 64, GX_TF_RGB5A3);
+  }
+  EXPECT_EQ(g_testKeptCopies, (std::vector<bool>{true, true, false, false}));
+  g_testKeptCopies.clear();
+  for (int frame = 0; frame < 6; ++frame) {
+    copy_in_a_frame(frame % 2 ? 0x6000 : 0x7000, 640, 456, GX_TF_RGB565);
+  }
+  EXPECT_EQ(g_testKeptCopies, (std::vector<bool>{true, true, true, true, false, false}));
+  // a large first copy can also be a photo or pause screen.
+  g_testKeptCopies.clear();
+  copy_in_a_frame(0x4000, 640, 456, GX_TF_RGB565);
+  copy_in_a_frame(0x5000, 64, 64, GX_TF_Z24X8);
+  EXPECT_EQ(g_testKeptCopies, (std::vector<bool>{true, false}));
 }
 
 TEST_F(GXFifoTest, DrawDoneProcessesPublishedAndUnpublishedTailBeforeCallback) {
@@ -2512,6 +2554,136 @@ TEST_F(GXFifoTest, LoadPosMtxImm_Translation) {
   EXPECT_FLOAT_EQ(decoded.m0[3], 10.0f);
   EXPECT_FLOAT_EQ(decoded.m1[3], 20.0f);
   EXPECT_FLOAT_EQ(decoded.m2[3], 30.0f);
+}
+
+// --- What frame interpolation is told: GXSetPosMtxSource, GXSetVertexOwner ---
+
+namespace aurora::gfx::testing {
+extern std::vector<std::pair<uint64_t, size_t>> ownedQuads;
+} // namespace aurora::gfx::testing
+
+class GXInterpolationTest : public GXFifoTest {
+protected:
+  void SetUp() override {
+    GXFifoTest::SetUp();
+    enable(true);
+    aurora::gfx::testing::ownedQuads.clear();
+  }
+  void TearDown() override {
+    enable(false);
+    GXFifoTest::TearDown();
+  }
+  static void enable(bool enabled) {
+    aurora::gx::detail::g_frameInterpolationFps = enabled ? 120 : 0;
+    aurora::gx::detail::g_frameInterpolationRecording = enabled;
+  }
+  static void quad(GXPrimitive primitive = GX_QUADS) {
+    GXBegin(primitive, GX_VTXFMT0, 4);
+    for (int i = 0; i < 4; ++i) {
+      GXPosition3f32(1.f, 2.f, 3.f);
+    }
+    GXEnd();
+  }
+  // A camera, vertices of three numbers, and nothing else.
+  static void scene(GXProjectionType type = GX_PERSPECTIVE) {
+    const float matrix[4][4] = {{1.8f, 0, 0, 0}, {0, 2.4f, 0, 0}, {0, 0, -0.001f, -1.f}, {0, 0, -1.f, 0}};
+    GXSetProjection(matrix, type);
+    GXClearVtxDesc();
+    GXSetVtxDesc(GX_VA_POS, GX_DIRECT);
+    GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_POS, GX_POS_XYZ, GX_F32, 0);
+  }
+};
+
+TEST_F(GXInterpolationTest, MatrixNamesDoNotTruncate) {
+  using aurora::gx::object_matrix;
+  EXPECT_NE(object_matrix(0x7fffffffffffULL, 65535), 0u);
+  EXPECT_EQ(object_matrix(0x800000000001ULL, 0), 0u);
+  EXPECT_EQ(object_matrix(1, 65536), 0u);
+}
+
+TEST_F(GXInterpolationTest, IdenticalMatricesMergeOnlyForTheSameSource) {
+  scene();
+  aurora::Mat3x4<float> a{}, b{};
+  const auto draw = [&](const void* source) {
+    GXLoadPosMtxImm(&a, GX_PNMTX0);
+    if (source) GXSetPosMtxSource(GX_PNMTX0, source);
+    quad();
+    decode_fifo(capture_fifo());
+  };
+  draw(&a);
+  const auto initial = aurora::gfx::g_testDrawCount;
+  aurora::gfx::testing::mergeDraws = true;
+  draw(&a);
+  EXPECT_EQ(aurora::gfx::g_testDrawCount, initial);
+  draw(&b);
+  EXPECT_EQ(aurora::gfx::g_testDrawCount, initial + 1);
+  draw(nullptr);
+  EXPECT_EQ(aurora::gfx::g_testDrawCount, initial + 2);
+  aurora::gfx::testing::mergeDraws = false;
+}
+
+TEST_F(GXInterpolationTest, AMatrixIsKnownByItsPlaceUntilItIsLoadedAgain) {
+  aurora::Mat3x4<float> mtx{};
+  GXLoadPosMtxImm(&mtx, GX_PNMTX1);
+  GXSetPosMtxSource(GX_PNMTX1, &mtx);
+  decode_fifo(capture_fifo());
+  EXPECT_EQ(gxState().pnMtxSources[1].address, reinterpret_cast<uintptr_t>(&mtx));
+  EXPECT_EQ(gxState().pnMtxSources[0].address, 0u);
+  gxState().pnMtxSources[2].address = 7;
+  GXLoadPosMtxImm(&mtx, GX_PNMTX1);
+  decode_fifo(capture_fifo());
+  EXPECT_EQ(gxState().pnMtxSources[1].address, 0u);
+  EXPECT_EQ(gxState().pnMtxSources[2].address, 7u);
+
+  // From an array the place comes along.
+  std::array<aurora::Mat3x4<float>, 3> array{};
+  GXSETARRAY(GX_POS_MTX_ARRAY, array.data(), sizeof(array), sizeof(array[0]), true);
+  GXLoadPosMtxIndx(2, GX_PNMTX4);
+  decode_fifo(flush_and_capture());
+  EXPECT_EQ(gxState().pnMtxSources[4].address, reinterpret_cast<uintptr_t>(&array[2]));
+
+  // Or its name, if somebody knows whose array it is.
+  GXSetPosMtxArrayObject(0x80123450);
+  GXLoadPosMtxIndx(2, GX_PNMTX4);
+  GXLoadPosMtxImm(&mtx, GX_PNMTX0);
+  GXSetPosMtxObject(GX_PNMTX0, 0x80123450, 1);
+  decode_fifo(flush_and_capture());
+  EXPECT_EQ(gxState().pnMtxSources[4].address, aurora::gx::object_matrix(0x80123450, 2));
+  EXPECT_EQ(gxState().pnMtxSources[0].address, aurora::gx::object_matrix(0x80123450, 1));
+  GXSetPosMtxArrayObject(0);
+  GXLoadPosMtxIndx(1, GX_PNMTX4);
+  decode_fifo(flush_and_capture());
+  EXPECT_EQ(gxState().pnMtxSources[4].address, reinterpret_cast<uintptr_t>(&array[1]));
+}
+
+TEST_F(GXInterpolationTest, AnOwnerCountsForTheNextQuadOnly) {
+  scene();
+  GXSetVertexOwner(5);
+  quad();
+  quad();
+  GXSetVertexOwner(6);
+  quad(GX_TRIANGLESTRIP);
+  quad();
+  decode_fifo(capture_fifo());
+  const auto& quads = aurora::gfx::testing::ownedQuads;
+  ASSERT_EQ(quads.size(), 1u);
+  EXPECT_EQ(quads[0].first, 5u);
+}
+
+TEST_F(GXInterpolationTest, QuadsOnTheScreenAreOwnedAsWell) {
+  scene(GX_ORTHOGRAPHIC);
+  GXSetVertexOwner(5);
+  quad();
+  decode_fifo(capture_fifo());
+  ASSERT_EQ(aurora::gfx::testing::ownedQuads.size(), 1u);
+  EXPECT_EQ(aurora::gfx::testing::ownedQuads[0].first, 5u);
+  // Without interpolation nothing is said at all.
+  enable(false);
+  capture_fifo();
+  aurora::Mat3x4<float> mtx{};
+  GXSetVertexOwner(5);
+  GXSetPosMtxSource(GX_PNMTX0, &mtx);
+  EXPECT_TRUE(capture_fifo().empty());
 }
 
 // --- GXLoadNrmMtxImm (XF 0x400-0x459) ---

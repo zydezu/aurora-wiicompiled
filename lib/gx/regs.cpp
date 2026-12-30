@@ -1098,6 +1098,10 @@ bool copy_xf_data(u32 addr, const u8* data, u32 len, std::endian e) noexcept {
     if (changed) {
       g_gxState.dirty |= DirtyUniform;
     }
+    // Whoever knows where a position matrix comes from says so after the load.
+    for (u32 slot = addr / 12; slot < MaxPnMtx && slot * 12 < addr + len; ++slot) {
+      g_gxState.pnMtxSources[slot] = {};
+    }
     XF_REQUIRE(stored, "XF: matrix copy leaves matrix memory: addr={:#x}, len={}", addr, len);
     return true;
   }
